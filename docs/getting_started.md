@@ -86,13 +86,23 @@ cd cluster-api-provider-bringyourownhost
 make prepare-byoh-docker-host-image
 ```
 
+The containers are privileged and share the kernel of the machine that runs them, as the hosts of the [end-to-end tests](local_dev.md#end-to-end-tests) do:
+- Raise the kernel limits on the machine before starting them. kube-proxy in the hosts cannot raise the conntrack limit from a container, and needs `max(32768 * CPUs, 131072)`. systemd, containerd and the kubelet in each host use the inotify instances and watches of root on the machine, and the kubelet fails with `inotify_init: too many open files` when they run out. If `net.netfilter.nf_conntrack_max` does not exist, load the module with `sudo modprobe nf_conntrack` first. `sysctl -w` does not keep the values after a reboot.
+  ```shell
+  sudo sysctl -w net.netfilter.nf_conntrack_max=$(( $(nproc) * 32768 > 131072 ? $(nproc) * 32768 : 131072 ))
+  sudo sysctl -w fs.inotify.max_user_instances=512 fs.inotify.max_user_watches=524288
+  ```
+- The installer loads the kernel modules `overlay` and `br_netfilter` into the kernel of the machine.
+- The containers share the swap of the machine. `swapoff` and `swapon` do nothing in the image, so that the installer does not turn off the swap of the machine, and the cluster templates for Docker hosts (`--flavor docker` below) tell the kubelet not to fail on swap.
+- The containers mount `/boot` of the machine, as kubeadm reads the kernel config there in its preflight checks.
+
 Once the image is ready, lets start 2 docker containers for our deployment. One for the control plane, and one for the worker. (you could of course run more)
 
 ```shell
 for i in {1..2}
 do
   echo "Creating docker container named host$i"
-  docker run --detach --tty --hostname host$i --name host$i --privileged --security-opt seccomp=unconfined --tmpfs /tmp --tmpfs /run --volume /var --volume /lib/modules:/lib/modules:ro --network kind byoh/node:e2e
+  docker run --detach --tty --hostname host$i --name host$i --privileged --security-opt seccomp=unconfined --tmpfs /tmp --tmpfs /run --volume /var --volume /lib/modules:/lib/modules:ro --volume /boot:/boot:ro --network kind byoh/node:e2e
 done
 ```
 
