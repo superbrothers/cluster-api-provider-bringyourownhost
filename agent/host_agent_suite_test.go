@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	clientset "k8s.io/client-go/kubernetes"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -31,14 +32,18 @@ import (
 )
 
 var (
-	pathToHostAgentBinary  string
-	kubeconfigFile         *os.File
-	k8sClient              client.Client
-	clientSet              clientset.Interface
-	tmpFilePrefix          = "kubeconfigFile-"
-	defaultByoMachineName  = "my-byomachine"
-	agentLogFile           = "/tmp/agent-integration.log"
-	execLogFile            = "/tmp/agent-exec.log"
+	pathToHostAgentBinary string
+	kubeconfigFile        *os.File
+	k8sClient             client.Client
+	clientSet             clientset.Interface
+	tmpFilePrefix         = "kubeconfigFile-"
+	defaultByoMachineName = "my-byomachine"
+	// logDir has the files of the logs of the agent and of the commands in the
+	// containers, which BeforeSuite creates for this run, as the tests of
+	// other working trees on the same machine may run at the same time.
+	logDir                 string
+	agentLogFile           string
+	execLogFile            string
 	fakeBootstrapSecret    = "fake-bootstrap-secret"
 	fakeInstallationSecret = "fake-installation-secret"
 	testEnv                *envtest.Environment
@@ -103,11 +108,17 @@ var _ = BeforeSuite(func() {
 	pathToHostAgentBinary, err = e2e.BuildHostAgentBinary()
 	Expect(err).NotTo(HaveOccurred())
 
+	logDir, err = os.MkdirTemp("", "byoh-agent-test-")
+	Expect(err).NotTo(HaveOccurred())
+	agentLogFile = filepath.Join(logDir, "agent-integration.log")
+	execLogFile = filepath.Join(logDir, "agent-exec.log")
+
 	writeKubeConfig()
 })
 
 var _ = AfterSuite(func() {
 	gexec.CleanupBuildArtifacts()
+	Expect(os.RemoveAll(logDir)).To(Succeed())
 	err := os.Remove(getKubeConfig().Name())
 	Expect(err).NotTo(HaveOccurred())
 	gexec.TerminateAndWait(time.Duration(10) * time.Second)
@@ -145,10 +156,18 @@ func setupTestInfra(ctx context.Context, hostname, kubeconfig string, namespace 
 		DockerClient:          dockerClient,
 		NetworkInterface:      "host",
 		ByoHostName:           hostname,
-		Port:                  testEnv.ControlPlane.APIServer.Port,
+		// The host shares the hostname of this machine on the host network,
+		// so the container has a name of its own, as the tests of other
+		// working trees on the same machine may run at the same time.
+		ContainerName: hostname + "-" + util.RandomString(6),
+		Port:          testEnv.ControlPlane.APIServer.Port,
 		CommandArgs: map[string]string{
 			"--namespace": namespace.Name,
 			"-v":          "1",
+			// The agent shares the network of this machine, so it does not
+			// serve the metrics, whose port the agents of the tests of other
+			// working trees may have.
+			"--metricsbindaddress": "0",
 		},
 		KubeconfigFile: kubeconfig,
 	}
@@ -171,13 +190,6 @@ func cleanup(ctx context.Context, byoHostContainer *container.CreateResponse, na
 		err = os.Remove(agentLogFile)
 		if err != nil {
 			e2e.Showf("error removing log file %s: %v", agentLogFile, err)
-		}
-	}
-	_, err = os.Stat(e2e.TempKubeconfigPath)
-	if err == nil {
-		err = os.Remove(e2e.TempKubeconfigPath)
-		if err != nil {
-			e2e.Showf("error removing kubeconfig file %s: %v", e2e.TempKubeconfigPath, err)
 		}
 	}
 }

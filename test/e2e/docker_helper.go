@@ -29,11 +29,23 @@ import (
 )
 
 const (
-	kindImage           = "byoh/node:e2e"
-	TempKubeconfigPath  = "/tmp/mgmt.conf"
-	bootstrapKubeconfig = "/tmp/boostrap-kubeconfig"
-	hostAgentPackage    = "github.com/superbrothers/cluster-api-provider-bringyourownhost/agent"
+	// defaultHostImage is the image of the hosts that make
+	// prepare-byoh-docker-host-image builds.
+	defaultHostImage = "byoh/node:e2e"
+	// hostImageEnv is the variable of the image of the hosts. The make
+	// targets of the tests set it to the image that they build with the ID of
+	// the working tree in its tag.
+	hostImageEnv     = "E2E_HOST_IMAGE"
+	hostAgentPackage = "github.com/superbrothers/cluster-api-provider-bringyourownhost/agent"
 )
+
+// hostImage returns the image of the hosts.
+func hostImage() string {
+	if image := os.Getenv(hostImageEnv); image != "" {
+		return image
+	}
+	return defaultHostImage
+}
 
 // shellCommand returns the command that runs the given shell script.
 func shellCommand(script string) []string {
@@ -57,9 +69,12 @@ type cpConfig struct {
 
 // ByoHostRunner runs bring-you-own-host cluster in docker
 type ByoHostRunner struct {
-	Context                 context.Context
-	clusterConName          string
-	ByoHostName             string
+	Context        context.Context
+	clusterConName string
+	ByoHostName    string
+	// ContainerName is the name of the container of the host. It is
+	// ByoHostName if empty.
+	ContainerName           string
 	PathToHostAgentBinary   string
 	Namespace               string
 	DockerClient            *client.Client
@@ -178,9 +193,13 @@ func copyToContainer(ctx context.Context, cli *client.Client, copyConfig cpConfi
 func (r *ByoHostRunner) createDockerContainer() (container.CreateResponse, error) {
 	tmpfs := map[string]string{"/run": "", "/tmp": ""}
 
+	name := r.ContainerName
+	if name == "" {
+		name = r.ByoHostName
+	}
 	return r.DockerClient.ContainerCreate(r.Context,
 		&container.Config{Hostname: r.ByoHostName,
-			Image: kindImage,
+			Image: hostImage(),
 		},
 		&container.HostConfig{Privileged: true,
 			SecurityOpt: []string{"seccomp=unconfined"},
@@ -191,29 +210,38 @@ func (r *ByoHostRunner) createDockerContainer() (container.CreateResponse, error
 			Binds: []string{"/var", "/lib/modules:/lib/modules:ro", "/boot:/boot:ro"},
 		},
 		&network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{r.NetworkInterface: {}}},
-		nil, r.ByoHostName)
+		nil, name)
 }
 
-func (r *ByoHostRunner) copyKubeconfig(config cpConfig, listopt container.ListOptions) error {
-	var kubeconfig []byte
-	if r.NetworkInterface == "host" {
-		listopt.Filters.Add("name", r.ByoHostName)
-		containers, err := r.DockerClient.ContainerList(r.Context, listopt)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(len(containers)).To(Equal(1))
+// copyKubeconfig copies the kubeconfig for the agent into the container of the
+// host, which config.container has. It writes the kubeconfig to a temporary
+// file of its own first, as the tests of other working trees on the same
+// machine may do the same at the same time.
+func (r *ByoHostRunner) copyKubeconfig(config cpConfig) error {
+	dir, err := os.MkdirTemp("", "byoh-e2e-kubeconfig-")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if removeErr := os.RemoveAll(dir); removeErr != nil {
+			Showf("error removing %s: %v", dir, removeErr)
+		}
+	}()
+	kubeconfigPath := filepath.Join(dir, "kubeconfig")
 
-		kubeconfig, err = os.ReadFile(r.KubeconfigFile)
+	if r.NetworkInterface == "host" {
+		kubeconfig, err := os.ReadFile(r.KubeconfigFile)
 		Expect(err).NotTo(HaveOccurred())
 
 		re := regexp.MustCompile("server:.*")
 		kubeconfig = re.ReplaceAll(kubeconfig, []byte("server: https://127.0.0.1:"+r.Port))
-		Expect(os.WriteFile(TempKubeconfigPath, kubeconfig, 0644)).NotTo(HaveOccurred()) //nolint:gosec,mnd
+		Expect(os.WriteFile(kubeconfigPath, kubeconfig, 0644)).NotTo(HaveOccurred()) //nolint:gosec,mnd
 
 		// If the --bootstrap-kubeconfig is not provided, the tests will use
 		// kubeconfig placed in ~/.byoh/config
 		if r.CommandArgs["--bootstrap-kubeconfig"] == "" {
 			// get the $HOME env variable to set the destination path for kubeconfig
-			execCommand, err := r.DockerClient.ContainerExecCreate(r.Context, containers[0].ID, container.ExecOptions{
+			execCommand, err := r.DockerClient.ContainerExecCreate(r.Context, config.container, container.ExecOptions{
 				AttachStdin:  false,
 				AttachStdout: true,
 				AttachStderr: true,
@@ -227,7 +255,7 @@ func (r *ByoHostRunner) copyKubeconfig(config cpConfig, listopt container.ListOp
 			Expect(err).ShouldNot(HaveOccurred())
 			homeDir = strings.TrimSuffix(homeDir, "\n")
 			// create the directory to place the kubeconfig
-			execCommand, err = r.DockerClient.ContainerExecCreate(r.Context, containers[0].ID, container.ExecOptions{
+			execCommand, err = r.DockerClient.ContainerExecCreate(r.Context, config.container, container.ExecOptions{
 				AttachStdin:  false,
 				AttachStdout: true,
 				AttachStderr: true,
@@ -237,14 +265,13 @@ func (r *ByoHostRunner) copyKubeconfig(config cpConfig, listopt container.ListOp
 			err = r.DockerClient.ContainerExecStart(r.Context, execCommand.ID, container.ExecStartOptions{})
 			Expect(err).ShouldNot(HaveOccurred())
 
-			config.sourcePath = TempKubeconfigPath
 			// SplitAfterN used to remove the unwanted special characters in the homeDir
 			config.destPath = strings.SplitAfterN(strings.TrimSpace(homeDir)+"/.byoh/config", "/", 2)[1] //nolint:mnd
 		} else {
-			config.sourcePath = TempKubeconfigPath
 			config.destPath = r.CommandArgs["--bootstrap-kubeconfig"]
 		}
 	} else {
+		listopt := container.ListOptions{Filters: filters.NewArgs()}
 		listopt.Filters.Add("name", r.clusterConName+"-control-plane")
 		containers, err := r.DockerClient.ContainerList(r.Context, listopt)
 		Expect(err).NotTo(HaveOccurred())
@@ -261,13 +288,11 @@ func (r *ByoHostRunner) copyKubeconfig(config cpConfig, listopt container.ListOp
 		bootstrapKubeconfigFileData, err := clientcmd.Load(kubeconfig)
 		Expect(err).NotTo(HaveOccurred())
 
-		err = clientcmd.WriteToFile(*bootstrapKubeconfigFileData, bootstrapKubeconfig)
+		err = clientcmd.WriteToFile(*bootstrapKubeconfigFileData, kubeconfigPath)
 		Expect(err).ShouldNot(HaveOccurred())
-
-		config.sourcePath = bootstrapKubeconfig
 	}
-	err := copyToContainer(r.Context, r.DockerClient, config)
-	return err
+	config.sourcePath = kubeconfigPath
+	return copyToContainer(r.Context, r.DockerClient, config)
 }
 
 // SetupByoDockerHost sets up the byohost docker container
@@ -288,10 +313,7 @@ func (r *ByoHostRunner) SetupByoDockerHost() (*container.CreateResponse, error) 
 	}
 	Expect(copyToContainer(r.Context, r.DockerClient, config)).NotTo(HaveOccurred())
 
-	listopt := container.ListOptions{}
-	listopt.Filters = filters.NewArgs()
-
-	err = r.copyKubeconfig(config, listopt)
+	err = r.copyKubeconfig(config)
 	return &byohost, err
 }
 

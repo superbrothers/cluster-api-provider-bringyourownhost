@@ -26,6 +26,8 @@ Run the other specs only when a change needs them, as all of them take more than
 GINKGO_FOCUS="\[K8s-upgrade\]" make test-e2e
 ```
 
+The tests can run in several working trees of the repository on the same machine at the same time, such as git worktrees, if the machine has the CPUs and the memory for all of them. Each working tree builds the images with its own tag, `ghcr.io/superbrothers/cluster-api-byoh-controller:dev-<ID>` and `byoh/node:e2e-<ID>`, where the ID is `WORKTREE_ID` in the Makefile, a checksum of the path. Remove the images of the working trees that you delete with `docker image rm`.
+
 On GitHub Actions, the `e2e-suite` workflow runs `[PR-Blocking]` on amd64 for the pull requests that are not drafts, and all the specs on amd64 and arm64 every week. Run it from the Actions tab or with `gh workflow run e2e.yml --ref <branch>` to run all the specs on a branch, or the specs that the input `focus` matches.
 
 # Host Agent Installer

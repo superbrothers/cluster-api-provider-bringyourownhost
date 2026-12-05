@@ -10,10 +10,17 @@ RELEASE_DIR := _dist
 
 # Image URL to use all building/pushing image targets
 IMG ?= ${REGISTRY}/${IMAGE_NAME}:${TAG}
+# The image of the hosts in containers, which the tests and
+# docs/getting_started.md run.
 BYOH_BASE_IMG = byoh/node:e2e
 # Produce CRDs that work back to Kubernetes 1.11 (no version conversion)
 
 REPO_ROOT := $(shell pwd)
+# The ID of this working tree, which the tests add to the tags of the images
+# that they build, so that the tests of other working trees on the same
+# machine, such as other git worktrees, do not replace the images while they
+# run.
+WORKTREE_ID ?= $(shell printf '%s' '$(REPO_ROOT)' | cksum | cut -d ' ' -f 1)
 # Go version of the container images that build the binaries, taken from the
 # toolchain directive in go.mod.
 GO_VERSION ?= $(shell sed -n 's/^toolchain go//p' go.mod)
@@ -153,14 +160,19 @@ cluster-templates-v1beta1: kustomize ## Generate cluster templates for v1beta1
 
 ##@ Test
 
+# The tests build the images with the ID of this working tree in their tags, and
+# pass them to the tests in E2E_HOST_IMAGE and E2E_CONTROLLER_IMAGE.
+test-coverage agent-test test-e2e: BYOH_BASE_IMG = byoh/node:e2e-$(WORKTREE_ID)
+test-e2e: TAG = dev-$(WORKTREE_ID)
+
 # Run tests
 test: $(GINKGO) generate fmt vet manifests test-coverage ## Run unit tests
 
 test-coverage: prepare-byoh-docker-host-image $(GINKGO) $(SETUP_ENVTEST) ## Run test-coverage
-	$(ENVTEST_ASSETS) $(GINKGO) --randomize-all -r --cover --coverprofile=cover.out --output-dir=. --skip-package=test .
+	E2E_HOST_IMAGE=$(BYOH_BASE_IMG) $(ENVTEST_ASSETS) $(GINKGO) --randomize-all -r --cover --coverprofile=cover.out --output-dir=. --skip-package=test .
 
 agent-test: prepare-byoh-docker-host-image $(GINKGO) $(SETUP_ENVTEST) ## Run agent tests
-	$(ENVTEST_ASSETS) $(GINKGO) --randomize-all -r --coverprofile cover.out $(HOST_AGENT_DIR)
+	E2E_HOST_IMAGE=$(BYOH_BASE_IMG) $(ENVTEST_ASSETS) $(GINKGO) --randomize-all -r --coverprofile cover.out $(HOST_AGENT_DIR)
 
 controller-test: $(GINKGO) $(SETUP_ENVTEST) ## Run controller tests
 	$(ENVTEST_ASSETS) $(GINKGO) --randomize-all --coverprofile cover.out --vv controllers/infrastructure
@@ -173,7 +185,7 @@ _SKIP_ARGS := $(if $(GINKGO_SKIP),-skip="$(GINKGO_SKIP)")
 # The test framework of Cluster API runs kustomize for the provider from
 # config/default.
 test-e2e: docker-build prepare-byoh-docker-host-image $(GINKGO) cluster-templates-e2e ## Run the end-to-end tests
-	CAPI_KUSTOMIZE_PATH=$(KUSTOMIZE) $(GINKGO) -v -trace -tags=e2e -focus="$(GINKGO_FOCUS)" $(_SKIP_ARGS) -nodes=$(GINKGO_NODES) --no-color=$(GINKGO_NOCOLOR) $(GINKGO_ARGS) test/e2e -- \
+	E2E_HOST_IMAGE=$(BYOH_BASE_IMG) E2E_CONTROLLER_IMAGE=$(IMG) CAPI_KUSTOMIZE_PATH=$(KUSTOMIZE) $(GINKGO) -v -trace -tags=e2e -focus="$(GINKGO_FOCUS)" $(_SKIP_ARGS) -nodes=$(GINKGO_NODES) --no-color=$(GINKGO_NOCOLOR) $(GINKGO_ARGS) test/e2e -- \
 	    -e2e.artifacts-folder="$(ARTIFACTS)" \
 	    -e2e.config="$(E2E_CONF_FILE)" \
 	    -e2e.skip-resource-cleanup=$(SKIP_RESOURCE_CLEANUP) -e2e.use-existing-cluster=$(USE_EXISTING_CLUSTER) \

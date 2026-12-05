@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"strings"
 
 	"github.com/docker/docker/api/types"
 )
@@ -17,10 +18,6 @@ import (
 const (
 	// DefaultFileMode the default file mode of files created for tests
 	DefaultFileMode fs.FileMode = 0777
-	// ReadByohControllerManagerLogShellFile location of script to read the controller manager log
-	ReadByohControllerManagerLogShellFile string = "/tmp/read-byoh-controller-manager-log.sh"
-	// ReadAllPodsShellFile location of script to read all pods logs
-	ReadAllPodsShellFile string = "/tmp/read-all-pods.sh"
 )
 
 // WriteDockerLog redirects the docker logs to the given file
@@ -86,58 +83,31 @@ func ShowFileContent(fileName string) {
 	Showf("######################End: Content of %s##################", fileName)
 }
 
-// ExecuteShellScript executes a given shell script file location
-func ExecuteShellScript(shellFileName string) {
-	cmd := exec.CommandContext(context.Background(), "/bin/sh", "-x", shellFileName)
+// ExecuteShellScript executes the given shell script with KUBECONFIG set to the
+// given kubeconfig, and shows the script and its output.
+func ExecuteShellScript(kubeconfigPath, script string) {
+	Showf("#######################Start: script##################")
+	Showf("%s", script)
+	Showf("######################End: script##################")
+	cmd := exec.CommandContext(context.Background(), "/bin/sh", "-x", "-c", script)
+	cmd.Env = append(os.Environ(), "KUBECONFIG="+kubeconfigPath)
 	output, err := cmd.Output()
 	if err != nil {
-		Showf("execute %s return failed: Get err %v, output: %s", shellFileName, err, output)
+		Showf("executing the script failed: Get err %v, output: %s", err, output)
 		return
 	}
-	Showf("#######################Start: execute result of %s##################", shellFileName)
+	Showf("#######################Start: execute result##################")
 	Showf("%s", string(output))
-	Showf("######################End: execute result of %s##################", shellFileName)
+	Showf("######################End: execute result##################")
 }
 
-// WriteShellScript writes shell script contents/commands to the given file location
-func WriteShellScript(shellFileName string, shellFileContent []string) {
-	f, err := os.OpenFile(shellFileName, os.O_APPEND|os.O_WRONLY|os.O_CREATE, DefaultFileMode)
-	if err != nil {
-		Showf("Open %s return failed: Get err %v", shellFileName, err)
-		return
-	}
-
-	defer func() {
-		deferredErr := f.Close()
-		if deferredErr != nil {
-			Showf("Close %s return failed: Get err %v", shellFileName, deferredErr)
-		}
-	}()
-
-	for _, line := range shellFileContent {
-		if _, err = f.WriteString(line); err != nil {
-			Showf("Write content %s return failed: Get err %v", line, err)
-			return
-		}
-		if _, err = f.WriteString("\n"); err != nil {
-			Showf("Write LF return failed: Get err %v", err)
-			return
-		}
-	}
-}
-
-// ShowInfo shows all the pods status, agent logs, and controller manager logs
-func ShowInfo(allAgentLogFiles []string) {
-	// show swap status
-	// showFileContent("/proc/swaps")
-
-	// show the status of  all pods
-	shellContent := []string{
-		"kubectl get pods --all-namespaces --kubeconfig /tmp/mgmt.conf",
-	}
-	WriteShellScript(ReadAllPodsShellFile, shellContent)
-	ShowFileContent(ReadAllPodsShellFile)
-	ExecuteShellScript(ReadAllPodsShellFile)
+// ShowInfo shows the pods of the management cluster whose kubeconfig is given,
+// the logs of the agents and the log of the manager of BYOH. It runs kubectl
+// without files of its own, as the tests of other working trees on the same
+// machine may run at the same time.
+func ShowInfo(kubeconfigPath string, allAgentLogFiles []string) {
+	// show the status of all pods
+	ExecuteShellScript(kubeconfigPath, "kubectl get pods --all-namespaces")
 
 	// show the agent log
 	for _, agentLogFile := range allAgentLogFiles {
@@ -145,13 +115,9 @@ func ShowInfo(allAgentLogFiles []string) {
 	}
 
 	// show byoh-controller-manager logs
-	shellContent = []string{
-		"podNamespace=`kubectl get pods --all-namespaces --kubeconfig /tmp/mgmt.conf | grep byoh-controller-manager | awk '{print $1}'`",
-		"podName=`kubectl get pods --all-namespaces --kubeconfig /tmp/mgmt.conf | grep byoh-controller-manager | awk '{print $2}'`",
-		"kubectl logs -n ${podNamespace} ${podName} --kubeconfig /tmp/mgmt.conf -c manager",
-	}
-
-	WriteShellScript(ReadByohControllerManagerLogShellFile, shellContent)
-	ShowFileContent(ReadByohControllerManagerLogShellFile)
-	ExecuteShellScript(ReadByohControllerManagerLogShellFile)
+	ExecuteShellScript(kubeconfigPath, strings.Join([]string{
+		"podNamespace=`kubectl get pods --all-namespaces | grep byoh-controller-manager | awk '{print $1}'`",
+		"podName=`kubectl get pods --all-namespaces | grep byoh-controller-manager | awk '{print $2}'`",
+		"kubectl logs -n ${podNamespace} ${podName} -c manager",
+	}, "\n"))
 }

@@ -162,7 +162,7 @@ var _ = Describe("Cluster upgrade test without spare hosts [K8s-upgrade]", func(
 
 	JustAfterEach(func() {
 		if CurrentSpecReport().Failed() {
-			ShowInfo(hosts.LogFiles())
+			ShowInfo(bootstrapClusterProxy.GetKubeconfigPath(), hosts.LogFiles())
 		}
 	})
 
@@ -170,15 +170,6 @@ var _ = Describe("Cluster upgrade test without spare hosts [K8s-upgrade]", func(
 		// Dumps all the resources in the spec namespace, then cleanups the cluster object and the spec namespace itself.
 		// The hosts and the load balancer are removed after this.
 		dumpSpecResourcesAndCleanup(ctx, specName, bootstrapClusterProxy, artifactFolder, namespace, cancelWatches, clusterResources.Cluster, e2eConfig.GetIntervals, skipCleanup)
-
-		err := os.Remove(ReadByohControllerManagerLogShellFile)
-		if err != nil {
-			Showf("error removing file %s: %v", ReadByohControllerManagerLogShellFile, err)
-		}
-		err = os.Remove(ReadAllPodsShellFile)
-		if err != nil {
-			Showf("error removing file %s: %v", ReadAllPodsShellFile, err)
-		}
 	})
 })
 
