@@ -16,11 +16,12 @@ sequenceDiagram
     Admin->>API: Create a BootstrapKubeconfig
     BYOH->>API: Create a bootstrap token, and write a bootstrap kubeconfig to the status
     Admin->>Agent: Copy the bootstrap kubeconfig to the host
-    Agent->>API: Create the CSR byoh-csr-<namespace>.<hostname> with the bootstrap token
+    Agent->>API: Create a CSR byoh-csr-<namespace>.<hostname>-<random> with the bootstrap token
     BYOH->>API: Check the CSR, and approve or deny it
     KCM->>API: Sign the approved CSR
-    Agent->>Agent: Write ~/.byoh/config with the certificate
+    Agent->>Agent: Keep the certificate in ~/.byoh/pki, and write ~/.byoh/config
     Agent->>API: Register the ByoHost <hostname> in <namespace> with the certificate
+    Agent->>API: Before the certificate expires, renew it with a CSR with the certificate
 ```
 
 ## Registering a host
@@ -74,32 +75,33 @@ sudo systemctl enable --now byoh-hostagent
 
 The agent uses the bootstrap kubeconfig only when `~/.byoh/config` does not exist; see [Restarting the agent](#restarting-the-agent). It then:
 
-1. generates a private key in the file `byoh-client.key.tmp` in its working directory (mode 0600; `/var/lib/byoh-hostagent` with the package), or reuses the file when it exists;
-2. creates a CertificateSigningRequest (CSR) named `byoh-csr-<namespace>.<hostname>` with the bootstrap token, where `<namespace>` is the namespace of `--namespace`:
+1. generates a private key, which it keeps in memory until it gets the certificate;
+2. creates a CertificateSigningRequest (CSR) with the bootstrap token, where `<namespace>` is the namespace of `--namespace`:
+    - a name that starts with `byoh-csr-<namespace>.<hostname>-`, followed by random characters that the API server adds (a long name is cut short before them), so that nobody can take the name in advance;
     - signer `kubernetes.io/kube-apiserver-client`;
     - usage `client auth`;
     - subject `CN=byoh:host:<namespace>:<hostname>`, `O=byoh:hosts`, without subject alternative names;
     - `expirationSeconds` from `--certExpiryDuration`, in seconds (365 days by default);
-3. waits up to one hour for the certificate, and exits with an error if it is not issued;
-4. writes `~/.byoh/config` (mode 0600) in the home directory of the user that runs it (`/root/.byoh/config` with the package), with the server and the CA of the bootstrap kubeconfig, the certificate and the private key, and removes `byoh-client.key.tmp`.
+3. waits up to one hour for the certificate, and exits with an error if it is not issued; when it starts again, it creates a new CSR;
+4. keeps the certificate and the private key in `~/.byoh/pki/byoh-client-<time>.pem` (mode 0600) in the home directory of the user that runs it (`/root/.byoh` with the package), and makes `~/.byoh/pki/byoh-client-current.pem` a symbolic link to it;
+5. writes `~/.byoh/config` (mode 0600) with the server and the CA of the bootstrap kubeconfig, and `~/.byoh/pki/byoh-client-current.pem` as the client certificate and the client key.
 
 `<hostname>` is the hostname of the host. It becomes the name of the ByoHost, so it must be a valid name of a Kubernetes object: a lowercase DNS subdomain. It must also be unique in the namespace: a host with the hostname of another host in the same namespace gets the identity `byoh:host:<namespace>:<hostname>` of that host, and takes over its ByoHost. Hosts in different namespaces have different identities, even with the same hostname. Some images, such as Ubuntu for Raspberry Pi, name every host `ubuntu`, so set the hostname of each host before you start its agent.
 
 ### 3. The CSR is approved
 
-The API server records who created the CSR in `spec.username` and `spec.groups`. The requester cannot change them. For a bootstrap token, they are `system:bootstrap:<token ID>` and the groups `system:bootstrappers`, `system:bootstrappers:byoh` and `system:authenticated`.
+The API server records who created the CSR in `spec.username` and `spec.groups`. The requester cannot change them. For a bootstrap token, they are `system:bootstrap:<token ID>` and the groups `system:bootstrappers`, `system:bootstrappers:byoh` and `system:authenticated`. For a host that renews its certificate (see [Certificate lifetime and renewal](#certificate-lifetime-and-renewal)), they are `byoh:host:<namespace>:<hostname>` and the groups `byoh:hosts` and `system:authenticated`.
 
-The signer `kubernetes.io/kube-apiserver-client` issues a client certificate of any subject that is approved, so the approver has to check the CSR (see [Kubernetes signers](https://kubernetes.io/docs/reference/access-authn-authz/certificate-signing-requests/#kubernetes-signers)). The ByoAdmission controller of the BYOH controller manager watches the CSRs whose names start with `byoh-csr-`, and approves one only when all of these hold:
+The signer `kubernetes.io/kube-apiserver-client` issues a client certificate of any subject that is approved, so the approver has to check the CSR (see [Kubernetes signers](https://kubernetes.io/docs/reference/access-authn-authz/certificate-signing-requests/#kubernetes-signers)). The ByoAdmission controller of the BYOH controller manager watches the CSRs of the requesters in the group `system:bootstrappers:byoh` or `byoh:hosts`, whatever their names are, and approves one only when all of these hold:
 
 - The signer is `kubernetes.io/kube-apiserver-client`.
 - The usages are `client auth`, optionally with `digital signature`, or with `digital signature` and `key encipherment`.
 - The request is signed with its key.
 - The subject has exactly two attributes: the organization `byoh:hosts` and the common name `byoh:host:<namespace>:<name>`, where `<namespace>` is a valid name of a namespace (a DNS label) and `<name>` is a lowercase DNS subdomain.
-- The name of the CSR is `byoh-csr-<namespace>.<name>`, for the namespace and the name in the common name.
 - The request has no subject alternative names.
-- The requester is a bootstrap token of BYOH: its groups include `system:bootstrappers:byoh`, and its username starts with `system:bootstrap:`.
+- The requester is a bootstrap token of BYOH, which registers a host: its groups include `system:bootstrappers:byoh`, and its username starts with `system:bootstrap:`. Or the requester is the host of the common name, which renews its certificate: its username is the common name, and its groups include `byoh:hosts`. A host cannot get a certificate of another host.
 
-ByoAdmission denies the other CSRs with the reason `ByohCSRInvalid` and a message that tells what failed. It leaves alone the CSRs of the other signers, and the CSRs that are already approved or denied.
+ByoAdmission denies the other CSRs of these requesters with the reason `ByohCSRInvalid` and a message that tells what failed. It leaves alone the CSRs of the other requesters and of the other signers, and the CSRs that are already approved or denied.
 
 ByoAdmission does not check the namespace in the common name against the bootstrap token yet, so any bootstrap token of BYOH can get a certificate for any namespace (see [Current limitations](#current-limitations)).
 
@@ -115,17 +117,19 @@ Set `MANUAL_CSR_APPROVAL` to `enable` to disable ByoAdmission, for example with 
 MANUAL_CSR_APPROVAL=enable clusterctl init --infrastructure byoh
 ```
 
-Then check each CSR as ByoAdmission does before you approve it:
+Then check each CSR as ByoAdmission does before you approve it. A host registers with a CSR named `byoh-csr-<namespace>.<hostname>-<random>`, and renews its certificate with a CSR named `csr-<random>` of the requester `byoh:host:<namespace>:<hostname>`:
 
 ```shell
 kubectl get csr
-# The requester: a bootstrap token of BYOH that you created for this host.
-kubectl get csr byoh-csr-<namespace>.<hostname> -o jsonpath='{.spec.username}{"\n"}{.spec.groups}{"\n"}{.spec.signerName}{"\n"}{.spec.usages}{"\n"}'
+# The requester: a bootstrap token of BYOH that you created for this host, or the host of the common name.
+kubectl get csr <name> -o jsonpath='{.spec.username}{"\n"}{.spec.groups}{"\n"}{.spec.signerName}{"\n"}{.spec.usages}{"\n"}'
 # The subject: only O=byoh:hosts and CN=byoh:host:<namespace>:<hostname>, with the namespace where you register
 # this host, and no subject alternative names.
-kubectl get csr byoh-csr-<namespace>.<hostname> -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -text
-kubectl certificate approve byoh-csr-<namespace>.<hostname>
+kubectl get csr <name> -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -text
+kubectl certificate approve <name>
 ```
+
+The agent waits up to 15 minutes for the certificate of a renewal, and then creates another CSR. Approve the latest one.
 
 Deny a CSR that you do not expect with `kubectl certificate deny`.
 
@@ -141,11 +145,13 @@ When `~/.byoh/config` exists, the agent uses it and does not use the bootstrap k
 
 The identity in the certificate includes the namespace of `--namespace`, so the agent cannot register its host in another namespace with the same certificate: the ByoHost webhook rejects the ByoHost. To change `--namespace` of a registered host, register the host again.
 
-To register the host again from the start, for example after its certificate has expired or to change `--namespace`, stop the agent, remove `~/.byoh/config`, and start the agent with a new bootstrap kubeconfig. With the package:
+The agent does not start when its certificate is for another namespace or hostname than `--namespace` and the hostname of the host, as it cannot renew the certificate for them.
+
+To register the host again from the start, for example after its certificate has expired or to change `--namespace`, stop the agent, remove `~/.byoh`, and start the agent with a new bootstrap kubeconfig. With the package:
 
 ```shell
 sudo systemctl stop byoh-hostagent
-sudo rm /root/.byoh/config
+sudo rm -r /root/.byoh
 sudo install -m 0600 bootstrap-kubeconfig-host1.conf /etc/byoh-hostagent/bootstrap-kubeconfig
 sudo systemctl start byoh-hostagent
 ```
@@ -157,7 +163,7 @@ The provider installs the following RBAC (`config/rbac`; the names get the prefi
 | Identity | User and groups | Permissions |
 |---|---|---|
 | Bootstrap token of a BootstrapKubeconfig | `system:bootstrap:<token ID>` in `system:bootstrappers` and `system:bootstrappers:byoh` | CertificateSigningRequests: create, get, list and watch (`byoh-csr-creator-clusterrole`) |
-| Host | `byoh:host:<namespace>:<hostname>` in `byoh:hosts` | ByoHosts in all namespaces: create, get, list and watch; `byohosts/status`: get, update and patch; events (`events.k8s.io`): create and patch (`byohost-editor-role`). Secrets in all namespaces: get (`secret-reader-clusterrole`) |
+| Host | `byoh:host:<namespace>:<hostname>` in `byoh:hosts` | ByoHosts in all namespaces: create, get, list and watch; `byohosts/status`: get, update and patch; events (`events.k8s.io`): create and patch (`byohost-editor-role`). Secrets in all namespaces: get (`secret-reader-clusterrole`). CertificateSigningRequests: create, get, list and watch (`byoh-csr-creator-clusterrole`) |
 | BYOH controller manager | the ServiceAccount `byoh-controller-manager` in `byoh-system` | `manager-role`, which includes all the verbs on Secrets in all namespaces, the resources of BYOH, and the approval of the CSRs of the signer `kubernetes.io/kube-apiserver-client` |
 
 An agent creates the ByoHost of its host, and then writes only its status (see [Host lifecycle](host_lifecycle.md#who-writes-each-field)). The ByoHost webhook checks the creation, the update and the deletion of ByoHosts, and the update of their status:
@@ -172,31 +178,35 @@ An agent creates the ByoHost of its host, and then writes only its status (see [
 
 The certificate of a host is valid for `--certExpiryDuration` seconds of the agent (365 days by default), up to the `--cluster-signing-duration` of kube-controller-manager.
 
-The agent renews the certificate only when the environment variable `CERTIFICATE_ROTATION` is `true`. It then checks the certificate every 5 seconds, and when less than 20% of its validity is left, it creates a CSR again with the bootstrap kubeconfig of `--bootstrap-kubeconfig`:
+The agent renews the certificate with the certificate itself, as the kubelet does, with the certificate manager of client-go:
 
-- The bootstrap token of the registration has expired by then, so put a new bootstrap kubeconfig at the same path before the renewal.
-- The agent writes the new certificate to `~/.byoh/config`, but the running agent keeps using the certificate that it loaded when it started. Restart the agent after the renewal.
+1. At a random time between 70% and 90% of the validity of the certificate, the agent generates a new private key, and creates a CSR named `csr-<random>` with the same subject, signer, usages and `expirationSeconds` as the registration. The requester is the host itself.
+2. ByoAdmission approves it (see [The CSR is approved](#3-the-csr-is-approved)), and kube-controller-manager signs it.
+3. The agent keeps the new certificate and its private key in a new file `~/.byoh/pki/byoh-client-<time>.pem`, and points `byoh-client-current.pem` to it. It leaves the old files.
+4. The running agent uses the new certificate without a restart: it reads the file again when it connects to the API server and every 5 minutes, and then closes the connections that use the old certificate.
 
-Without the renewal, register the host again before its certificate expires (see [Restarting the agent](#restarting-the-agent)).
+When a renewal fails, the agent tries again, at first with a backoff and then every 32 seconds, and waits up to 15 minutes for each CSR. The agent renews the certificate only when `~/.byoh/config` refers to `~/.byoh/pki/byoh-client-current.pem`, as the agent writes it at the registration.
+
+When the certificate has expired, for example after the host was off for a long time, the agent cannot renew it. Register the host again (see [Restarting the agent](#restarting-the-agent)).
 
 ## Operating securely
 
-- Create a BootstrapKubeconfig for each host just before you start its agent, and copy its bootstrap kubeconfig only to that host. Remove the file from the host after the registration (`sudo rm /etc/byoh-hostagent/bootstrap-kubeconfig` with the package), unless the agent renews its certificate with it.
-- Keep `~/.byoh/config` on the host readable only by root. It contains the private key of the host.
+- Create a BootstrapKubeconfig for each host just before you start its agent, and copy its bootstrap kubeconfig only to that host. Remove the file from the host after the registration (`sudo rm /etc/byoh-hostagent/bootstrap-kubeconfig` with the package). The agent renews the certificate with the certificate itself, not with the bootstrap kubeconfig.
+- Keep `~/.byoh` on the host readable only by root. `~/.byoh/pki` has the private keys of the host.
 - Delete the BootstrapKubeconfigs that you no longer need, as their status keeps the token. Deleting a BootstrapKubeconfig does not delete its token. An expired token can no longer be used, and the token cleaner of kube-controller-manager deletes it if it is enabled (kubeadm enables it). To revoke a token before it expires, delete its Secret. The token ID is the part of the token before the dot:
 
   ```shell
   kubectl -n kube-system delete secret bootstrap-token-<token ID>
   ```
 
-- Kubernetes cannot revoke a client certificate. When you remove a host, delete its ByoHost after its Machine is deleted, and remove the kubeconfig and the private key of the host from it (`sudo apt purge byoh-hostagent` with the package removes `/root/.byoh`). The certificate of the host stays valid until it expires, with the permissions of the group `byoh:hosts`. A shorter `--certExpiryDuration` shortens this period. If a host may be compromised, the only ways to stop its certificate earlier are to remove the permissions of the group `byoh:hosts`, which stops all the hosts, or to rotate the CA of the cluster.
+- Kubernetes cannot revoke a client certificate. When you remove a host, delete its ByoHost after its Machine is deleted, and remove the kubeconfig and the private key of the host from it (`sudo apt purge byoh-hostagent` with the package removes `/root/.byoh`). The certificate of the host stays valid until it expires, with the permissions of the group `byoh:hosts`. A shorter `--certExpiryDuration` shortens this period. Until then, the host can also renew the certificate: ByoAdmission approves the renewal of a host whose certificate is valid, even after its ByoHost is deleted. If a host may be compromised, the only ways to stop its certificate earlier are to remove the permissions of the group `byoh:hosts`, which stops all the hosts, or to rotate the CA of the cluster. With `MANUAL_CSR_APPROVAL`, you can deny its renewals, but its certificate stays valid until it expires.
 - Check the CSRs with `kubectl get csr`. The condition of a denied CSR tells why:
 
   ```shell
-  kubectl get csr byoh-csr-<namespace>.<hostname> -o jsonpath='{.status.conditions}'
+  kubectl get csr <name> -o jsonpath='{.status.conditions}'
   ```
 
-  The agent creates the CSR of the same name again when it restarts, and fails while the denied CSR exists. Delete the CSR after you fix the cause. kube-controller-manager also deletes a denied CSR one hour later.
+  After you fix the cause, restart the agent, which creates a new CSR. kube-controller-manager deletes a denied CSR one hour later.
 
 ## Current limitations
 
@@ -204,5 +214,3 @@ The following are known, and are planned to be changed:
 
 - A host can get all the Secrets in all namespaces, and list all the ByoHosts. A compromised host can read the bootstrap data of the other hosts, which their ByoHosts refer to in `spec.bootstrapSecret`. In a self-hosted management cluster, it can also read `<cluster>-kubeconfig`, which is the administrator kubeconfig of the management cluster itself. Planned: let a host read only the Secrets of its own ByoHost.
 - A bootstrap token of BYOH can get a certificate of any host name in any namespace, including the names of registered hosts. Planned: bind each bootstrap token to a namespace and a host name for one use, and deny the CSRs for the names of registered hosts.
-- The name of the CSR is fixed for each host. Someone who can create CSRs can create `byoh-csr-<namespace>.<hostname>` first, and the host cannot get its certificate until that CSR is removed.
-- The renewal of a certificate needs a new bootstrap kubeconfig and a restart of the agent. Planned: renew with the certificate of the host.

@@ -161,7 +161,7 @@ pass "restarted, and the unit is enabled"
 echo "--- Remove stops the agent and keeps the configuration and the credentials"
 echo "not a kubeconfig" > /etc/byoh-hostagent/bootstrap-kubeconfig
 echo "not a key" > /root/.byoh/byoh-deb-test.key
-echo "not a key" > /var/lib/byoh-hostagent/byoh-client.key.tmp
+echo "not a script" > /var/lib/byoh-hostagent/uninstall.sh
 apt_get remove byoh-hostagent
 [ "$(package_state)" = "rc" ] || fail "the package is not removed"
 [ "$(is_active)" = "inactive" ] || fail "the unit is running"

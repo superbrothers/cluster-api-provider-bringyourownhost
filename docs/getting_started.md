@@ -318,7 +318,7 @@ The package `byoh-hostagent` installs:
 - `/etc/default/byoh-hostagent`, which sets `BYOH_HOSTAGENT_ARGS`;
 - `/etc/byoh-hostagent/` (mode 0700), for the bootstrap kubeconfig of the host.
 
-The agent keeps the kubeconfig of the host, with its certificate and private key, in `/root/.byoh/config`, and its temporary files in `/var/lib/byoh-hostagent`.
+The agent keeps the kubeconfig of the host in `/root/.byoh/config`, the certificates of the host with their private keys in `/root/.byoh/pki`, and the uninstall script of the Kubernetes components in `/var/lib/byoh-hostagent`.
 
 ### Changing the flags
 

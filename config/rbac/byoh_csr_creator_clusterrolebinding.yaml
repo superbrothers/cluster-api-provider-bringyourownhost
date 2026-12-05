@@ -7,9 +7,12 @@ roleRef:
   kind: ClusterRole
   name: byoh-csr-creator-clusterrole
 subjects:
-# Only the bootstrap tokens of BYOH create the CSRs of the hosts. The agents
-# renew their certificates with the bootstrap tokens too, and ByoAdmission
-# denies the CSRs from the other users.
+# The bootstrap tokens of BYOH create the CSRs to register the hosts, and the
+# hosts create the CSRs to renew their own certificates. ByoAdmission denies
+# the CSRs of other subjects from them.
 - apiGroup: rbac.authorization.k8s.io
   kind: Group
   name: system:bootstrappers:byoh
+- apiGroup: rbac.authorization.k8s.io
+  kind: Group
+  name: byoh:hosts

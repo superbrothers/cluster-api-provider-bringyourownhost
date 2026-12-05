@@ -29,7 +29,12 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 	const (
 		hostNamespace = "my-namespace"
 		hostName      = "my-host"
-		csrName       = "byoh-csr-" + hostNamespace + "." + hostName
+		// csrName is a name that the API server generates for the CSR with
+		// which an agent registers its host.
+		csrName = "byoh-csr-" + hostNamespace + "." + hostName + "-x7k2p"
+		// renewalCSRName is a name that the API server generates for the
+		// CSR with which an agent renews the certificate of its host.
+		renewalCSRName = "csr-b9q4z"
 		// bootstrapUser is the user of a bootstrap token of BYOH.
 		bootstrapUser = "system:bootstrap:abcdef"
 	)
@@ -91,6 +96,19 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		Expect(csr.Status.Conditions).To(ConsistOf(approved))
 	})
 
+	It("should approve the CSR of a host whatever its name is, as the requester chooses it", func() {
+		csr := reconcileCSR(builder.CertificateSigningRequest("byoh-csr-"+hostNamespace+".another-host-x7k2p", hostUser, infrastructurev1beta1.HostsGroup, 2048).
+			WithRequester(bootstrapUser, bootstrapGroups...))
+		Expect(csr.Status.Conditions).To(ConsistOf(approved))
+	})
+
+	It("should approve the CSR of a host that renews its certificate with the certificate itself", func() {
+		csr := reconcileCSR(builder.CertificateSigningRequest(renewalCSRName, hostUser, infrastructurev1beta1.HostsGroup, 2048).
+			WithRequester(hostUser, hostGroups...).
+			WithUsages(certv1.UsageDigitalSignature, certv1.UsageClientAuth))
+		Expect(csr.Status.Conditions).To(ConsistOf(approved))
+	})
+
 	DescribeTable("should deny the CSR that is not one of a host",
 		func(csrBuilder func() *builder.CertificateSigningRequestBuilder, message string) {
 			csr := reconcileCSR(csrBuilder())
@@ -137,14 +155,6 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 			return builder.CertificateSigningRequest(csrName, "byoh:host:"+hostNamespace+":", infrastructurev1beta1.HostsGroup, 2048).
 				WithRequester(bootstrapUser, bootstrapGroups...)
 		}, "in the common name is invalid"),
-		Entry("with a name of another host", func() *builder.CertificateSigningRequestBuilder {
-			return builder.CertificateSigningRequest("byoh-csr-"+hostNamespace+".another-host", hostUser, infrastructurev1beta1.HostsGroup, 2048).
-				WithRequester(bootstrapUser, bootstrapGroups...)
-		}, `the name of the CSR must be "`+csrName+`" for the common name`),
-		Entry("with a name of the host in another namespace", func() *builder.CertificateSigningRequestBuilder {
-			return builder.CertificateSigningRequest("byoh-csr-another-namespace."+hostName, hostUser, infrastructurev1beta1.HostsGroup, 2048).
-				WithRequester(bootstrapUser, bootstrapGroups...)
-		}, `the name of the CSR must be "`+csrName+`" for the common name`),
 		Entry("with an organizational unit", func() *builder.CertificateSigningRequestBuilder {
 			return hostCSR().WithExtraNames(pkix.AttributeTypeAndValue{Type: asn1.ObjectIdentifier{2, 5, 4, 11}, Value: "system:masters"})
 		}, "the subject must have only one organization and one common name"),
@@ -175,11 +185,14 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		Entry("from a user in the group of the bootstrap tokens of BYOH that is not a bootstrap token", func() *builder.CertificateSigningRequestBuilder {
 			return hostCSR().WithRequester("kubernetes-admin", infrastructurev1beta1.BootstrapTokenExtraGroups)
 		}, "the requester"),
-		Entry("from the host itself, which renews its certificate with a bootstrap token for now", func() *builder.CertificateSigningRequestBuilder {
-			return hostCSR().WithRequester(hostUser, hostGroups...)
-		}, "the requester"),
 		Entry("from another host", func() *builder.CertificateSigningRequestBuilder {
 			return hostCSR().WithRequester("byoh:host:"+hostNamespace+":another-host", hostGroups...)
+		}, "the requester"),
+		Entry("from the host of the same name in another namespace", func() *builder.CertificateSigningRequestBuilder {
+			return hostCSR().WithRequester("byoh:host:another-namespace:"+hostName, hostGroups...)
+		}, "the requester"),
+		Entry("from a user of the name of the host that is not in the group of the hosts", func() *builder.CertificateSigningRequestBuilder {
+			return hostCSR().WithRequester(hostUser, "system:authenticated")
 		}, "the requester"),
 		Entry("from another user", func() *builder.CertificateSigningRequestBuilder {
 			return hostCSR().WithRequester("kubernetes-admin", "kubeadm:cluster-admins", "system:authenticated")

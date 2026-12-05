@@ -22,7 +22,8 @@ StartLimitIntervalSec=0
 # of the host in ~/.byoh/config.
 User=root
 EnvironmentFile=-/etc/default/byoh-hostagent
-# The agent writes temporary files to its working directory.
+# The agent keeps the uninstall script of the Kubernetes components in its
+# working directory.
 StateDirectory=byoh-hostagent
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/byoh-hostagent
