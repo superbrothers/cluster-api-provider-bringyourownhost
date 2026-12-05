@@ -32,11 +32,14 @@ var _ = Describe("BootstrapKubeconfig Webhook", func() {
 		testCADataEmpty             = ""
 		testCADataInvalid           = "test-ca-data"
 		testPEMDataInvalid          = b64.StdEncoding.EncodeToString([]byte(testCADataInvalid))
+		testHostName                = "test-host"
+		testHostNameInvalid         = "Test_Host"
 	)
 	Context("When BootstrapKubeconfig gets a create request", func() {
 
 		It("should reject the request if APIServer is not a valid URL", func() {
 			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithHostName(testHostName).
 				WithServer(testServerInvalidURL).
 				Build()
 			err = k8sClient.Create(ctx, bootstrapKubeconfig)
@@ -46,6 +49,7 @@ var _ = Describe("BootstrapKubeconfig Webhook", func() {
 
 		It("should reject the request if APIServer field is empty", func() {
 			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithHostName(testHostName).
 				WithServer(testServerEmpty).
 				Build()
 			err = k8sClient.Create(ctx, bootstrapKubeconfig)
@@ -56,6 +60,7 @@ var _ = Describe("BootstrapKubeconfig Webhook", func() {
 
 		It("should reject the request if APIServer address does not have https scheme specified", func() {
 			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithHostName(testHostName).
 				WithServer(testServerWithoutScheme).
 				Build()
 			err = k8sClient.Create(ctx, bootstrapKubeconfig)
@@ -65,6 +70,7 @@ var _ = Describe("BootstrapKubeconfig Webhook", func() {
 
 		It("should reject the request if APIServer address hostname is not specified", func() {
 			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithHostName(testHostName).
 				WithServer(testServerWithoutHostname).
 				Build()
 			err = k8sClient.Create(ctx, bootstrapKubeconfig)
@@ -74,6 +80,7 @@ var _ = Describe("BootstrapKubeconfig Webhook", func() {
 
 		It("should reject the request if APIServer address does not have the port info", func() {
 			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithHostName(testHostName).
 				WithServer(testServerWithoutPort).
 				Build()
 			err = k8sClient.Create(ctx, bootstrapKubeconfig)
@@ -83,6 +90,7 @@ var _ = Describe("BootstrapKubeconfig Webhook", func() {
 
 		It("should reject the request if CertificateAuthorityData field is empty", func() {
 			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithHostName(testHostName).
 				WithServer(testServerValid).
 				WithCAData(testCADataEmpty).
 				Build()
@@ -94,6 +102,7 @@ var _ = Describe("BootstrapKubeconfig Webhook", func() {
 
 		It("should reject request if CertificateAuthorityData cannot be base64 decoded", func() {
 			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithHostName(testHostName).
 				WithServer(testServerValid).
 				WithCAData(testCADataInvalid).
 				Build()
@@ -105,6 +114,7 @@ var _ = Describe("BootstrapKubeconfig Webhook", func() {
 
 		It("should reject request if CertificateAuthorityData is not PEM encoded", func() {
 			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithHostName(testHostName).
 				WithServer(testServerValid).
 				WithCAData(testPEMDataInvalid).
 				Build()
@@ -114,11 +124,32 @@ var _ = Describe("BootstrapKubeconfig Webhook", func() {
 
 		})
 
+		It("should reject the request if HostName field is empty", func() {
+			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithServer(testServerValid).
+				WithCAData(b64.StdEncoding.EncodeToString(cfg.CAData)).
+				Build()
+			err = k8sClient.Create(ctx, bootstrapKubeconfig)
+			// The schema of the CRD rejects it before the webhook.
+			Expect(err).To(MatchError(ContainSubstring("spec.hostName")))
+		})
+
+		It("should reject the request if HostName is not a valid name of a ByoHost", func() {
+			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithHostName(testHostNameInvalid).
+				WithServer(testServerValid).
+				WithCAData(b64.StdEncoding.EncodeToString(cfg.CAData)).
+				Build()
+			err = k8sClient.Create(ctx, bootstrapKubeconfig)
+			Expect(err).To(MatchError(ContainSubstring(fmt.Sprintf("admission webhook \"vbootstrapkubeconfig.kb.io\" denied the request: spec.hostName: Invalid value: %q: the host name must be a valid name of a ByoHost", testHostNameInvalid))))
+		})
+
 		It("should accept the request if all fields are valid", func() {
 			// use from config of envtest
 			testCADataValid := b64.StdEncoding.EncodeToString(cfg.CAData)
 
 			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithHostName(testHostName).
 				WithServer(testServerValid).
 				WithCAData(testCADataValid).
 				Build()
@@ -137,6 +168,7 @@ var _ = Describe("BootstrapKubeconfig Webhook", func() {
 			testCADataValid := b64.StdEncoding.EncodeToString(cfg.CAData)
 
 			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithHostName(testHostName).
 				WithServer(testServerValid).
 				WithCAData(testCADataValid).
 				Build()
@@ -207,6 +239,13 @@ var _ = Describe("BootstrapKubeconfig Webhook", func() {
 
 		})
 
+		It("should reject the request if HostName is changed", func() {
+			createdBootstrapKubeconfig.Spec.HostName = "another-host"
+			err = ph.Patch(ctx, createdBootstrapKubeconfig)
+			// The patch helper wraps the error of the webhook.
+			Expect(err).To(MatchError(ContainSubstring("admission webhook \"vbootstrapkubeconfig.kb.io\" denied the request: spec.hostName: Forbidden: the host name cannot be changed")))
+		})
+
 		It("should accept the request if all fields are valid", func() {
 			// patch a valid APIServer value
 			createdBootstrapKubeconfig.Spec.APIServer = "https://1.2.3.4:5678"
@@ -225,6 +264,7 @@ var _ = Describe("BootstrapKubeconfig Webhook", func() {
 			testCADataValid := b64.StdEncoding.EncodeToString(cfg.CAData)
 
 			bootstrapKubeconfig = builder.BootstrapKubeconfig(defaultNamespace, testBootstrapKubeconfigName).
+				WithHostName(testHostName).
 				WithServer(testServerValid).
 				WithCAData(testCADataValid).
 				Build()

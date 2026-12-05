@@ -115,7 +115,7 @@ func (h *byoHosts) startHost(ctx context.Context, namespace string, host byoHost
 			"--v":                    "1",
 			"--label":                "role=" + string(host.Role),
 		},
-		BootstrapKubeconfigData: generateBootstrapKubeconfig(ctx, bootstrapClusterProxy, clusterConName),
+		BootstrapKubeconfigData: generateBootstrapKubeconfig(ctx, bootstrapClusterProxy, clusterConName, namespace, host.Name),
 	}
 	// The container is named after the host.
 	h.hostContainers = append(h.hostContainers, host.Name)

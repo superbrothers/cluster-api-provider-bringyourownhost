@@ -383,14 +383,18 @@ func Byf(format string, a ...interface{}) {
 	By(fmt.Sprintf(format, a...))
 }
 
-func generateBootstrapKubeconfig(ctx context.Context, clusterProxy framework.ClusterProxy, name string) string {
+// generateBootstrapKubeconfig creates a BootstrapKubeconfig for the host of
+// the namespace and the host name, as its bootstrap token can get the
+// certificate of that host only, and returns the bootstrap kubeconfig.
+func generateBootstrapKubeconfig(ctx context.Context, clusterProxy framework.ClusterProxy, name, namespace, hostName string) string {
 	config, _ := clientcmd.LoadFromFile(clusterProxy.GetKubeconfigPath())
 	name = "kind-" + name
 
 	server := config.Clusters[name].Server
 	caData := b64.StdEncoding.EncodeToString(config.Clusters[name].CertificateAuthorityData)
 	skipTLS := config.Clusters[name].InsecureSkipTLSVerify
-	bootstrapKubeconfigCRD := builder.BootstrapKubeconfig("default", "test-config").
+	bootstrapKubeconfigCRD := builder.BootstrapKubeconfig(namespace, hostName+"-").
+		WithHostName(hostName).
 		WithServer(server).
 		WithSkipTLSVerify(skipTLS).
 		WithCAData(caData).

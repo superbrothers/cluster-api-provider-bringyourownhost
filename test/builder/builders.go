@@ -693,6 +693,7 @@ type BootstrapKubeconfigBuilder struct {
 	server        string
 	skipTLSVerify bool
 	caData        string
+	hostName      string
 }
 
 func BootstrapKubeconfig(namespace, name string) *BootstrapKubeconfigBuilder {
@@ -720,6 +721,12 @@ func (b *BootstrapKubeconfigBuilder) WithCAData(caData string) *BootstrapKubecon
 	return b
 }
 
+// WithHostName adds the host name that the bootstrap token is bound to
+func (b *BootstrapKubeconfigBuilder) WithHostName(hostName string) *BootstrapKubeconfigBuilder {
+	b.hostName = hostName
+	return b
+}
+
 // Build returns a BootstrapKubeconfig with the attributes added to the BootstrapKubeconfigBuilder
 func (b *BootstrapKubeconfigBuilder) Build() *infrastructurev1beta1.BootstrapKubeconfig {
 	bootstrapKubeconfig := &infrastructurev1beta1.BootstrapKubeconfig{
@@ -735,6 +742,7 @@ func (b *BootstrapKubeconfigBuilder) Build() *infrastructurev1beta1.BootstrapKub
 			APIServer:                b.server,
 			InsecureSkipTLSVerify:    b.skipTLSVerify,
 			CertificateAuthorityData: b.caData,
+			HostName:                 b.hostName,
 		},
 		Status: infrastructurev1beta1.BootstrapKubeconfigStatus{},
 	}

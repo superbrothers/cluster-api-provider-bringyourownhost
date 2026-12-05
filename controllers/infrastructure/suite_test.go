@@ -143,6 +143,7 @@ var _ = BeforeSuite(func() {
 
 	byoAdmissionReconciler = &controllers.ByoAdmissionReconciler{
 		ClientSet: clientSetFake,
+		Client:    k8sManager.GetClient(),
 	}
 	err = byoAdmissionReconciler.SetupWithManager(k8sManager)
 	Expect(err).NotTo(HaveOccurred())

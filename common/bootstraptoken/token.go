@@ -25,9 +25,14 @@ func GetTokenIDSecretFromBootstrapToken(tokenStr string) (tokenID, tokenSecret s
 	return substrs[1], substrs[2], nil
 }
 
-// GenerateSecretFromBootstrapTokenStr builds the secret object from the token string
-// It also adds default description and auth groups that can be used by the bootstrap-kubeconfig
-func GenerateSecretFromBootstrapToken(tokenStr string, ttl time.Duration) (*v1.Secret, error) {
+// GenerateSecretFromBootstrapToken builds the secret object from the token
+// string for the host of the namespace and the host name. It also adds the
+// description and the auth groups that the bootstrap kubeconfig uses, and the
+// annotations that bind the token to the host, which ByoAdmission checks.
+func GenerateSecretFromBootstrapToken(tokenStr string, ttl time.Duration, namespace, hostName string) (*v1.Secret, error) {
+	if namespace == "" || hostName == "" {
+		return nil, fmt.Errorf("the namespace and the host name of the host of the bootstrap token are required")
+	}
 	tokenID, tokenSecret, err := GetTokenIDSecretFromBootstrapToken(tokenStr)
 	if err != nil {
 		return nil, err
@@ -38,7 +43,7 @@ func GenerateSecretFromBootstrapToken(tokenStr string, ttl time.Duration) (*v1.S
 		bootstrapapi.BootstrapTokenExpirationKey:       []byte(time.Now().UTC().Add(ttl).Format(time.RFC3339)),
 		bootstrapapi.BootstrapTokenUsageSigningKey:     []byte("true"),
 		bootstrapapi.BootstrapTokenUsageAuthentication: []byte("true"),
-		bootstrapapi.BootstrapTokenDescriptionKey:      []byte(infrastructurev1beta1.BootstrapTokenDescription),
+		bootstrapapi.BootstrapTokenDescriptionKey:      []byte(fmt.Sprintf("%s for the host %s/%s", infrastructurev1beta1.BootstrapTokenDescription, namespace, hostName)),
 		bootstrapapi.BootstrapTokenExtraGroupsKey:      []byte(infrastructurev1beta1.BootstrapTokenExtraGroups),
 	}
 
@@ -46,6 +51,10 @@ func GenerateSecretFromBootstrapToken(tokenStr string, ttl time.Duration) (*v1.S
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      bootstraputil.BootstrapTokenSecretName(tokenID),
 			Namespace: metav1.NamespaceSystem,
+			Annotations: map[string]string{
+				infrastructurev1beta1.BootstrapTokenHostNamespaceAnnotation: namespace,
+				infrastructurev1beta1.BootstrapTokenHostNameAnnotation:      hostName,
+			},
 		},
 		Type: bootstrapapi.SecretTypeBootstrapToken,
 		Data: secretData,

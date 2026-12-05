@@ -107,9 +107,9 @@ APISERVER=$(kubectl config view -ojsonpath='{.clusters[0].cluster.server}')
 CA_CERT=$(kubectl config view --flatten -ojsonpath='{.clusters[0].cluster.certificate-authority-data}')
 ```
 
-Each host needs its own bootstrap kubeconfig, and it must be used within 30 minutes, as the bootstrap token in it expires then. See [Host registration and permissions](host_registration.md) for how the hosts join the management cluster and what they can do there.
+Each host needs its own bootstrap kubeconfig, and it must be used within 30 minutes, as the bootstrap token in it expires then. The bootstrap token can get the certificate of one host only, once: the host of `hostName` (the hostname of the host) in the namespace of the BootstrapKubeconfig, which must be the namespace where the host registers. See [Host registration and permissions](host_registration.md) for how the hosts join the management cluster and what they can do there.
 
-Create a BootstrapKubeconfig CR for each host (2 for this guide) as follows
+Create a BootstrapKubeconfig CR for each host (2 for this guide, `host1` and `host2`; use the hostnames of your hosts instead) as follows
 ```shell
 for i in {1..2}
 do
@@ -120,6 +120,7 @@ metadata:
   name: bootstrap-kubeconfig-host$i
   namespace: default
 spec:
+  hostName: host$i
   apiserver: "$APISERVER"
   certificate-authority-data: "$CA_CERT"
 EOF
@@ -177,7 +178,7 @@ If you are trying this on your own hosts, install the agent from the deb package
     ```shell
     sudo install -m 0600 bootstrap-kubeconfig-host1.conf /etc/byoh-hostagent/bootstrap-kubeconfig
     ```
-3. Set the flags of the agent in `BYOH_HOSTAGENT_ARGS` of `/etc/default/byoh-hostagent` with `sudoedit /etc/default/byoh-hostagent`. Set the label of the role of the host: `role=control-plane` for the control plane, and `role=worker` for the workers. The cluster templates select the hosts by this label. Register the host in the namespace of the cluster, as a ByoMachine selects only the ByoHosts in its own namespace: add `--namespace=<namespace>` when the cluster is not in `default`. See [BYOH agent](byoh_agent.md) for the flags.
+3. Set the flags of the agent in `BYOH_HOSTAGENT_ARGS` of `/etc/default/byoh-hostagent` with `sudoedit /etc/default/byoh-hostagent`. Set the label of the role of the host: `role=control-plane` for the control plane, and `role=worker` for the workers. The cluster templates select the hosts by this label. Register the host in the namespace of the cluster, as a ByoMachine selects only the ByoHosts in its own namespace: add `--namespace=<namespace>` when the cluster is not in `default`, with the BootstrapKubeconfig of the host in that namespace. See [BYOH agent](byoh_agent.md) for the flags.
     ```shell
     BYOH_HOSTAGENT_ARGS="--label=role=control-plane"
     ```
