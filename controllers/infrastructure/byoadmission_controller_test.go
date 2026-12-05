@@ -18,10 +18,13 @@ import (
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/test/builder"
 	certv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/scheme"
 	k8stesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -37,6 +40,12 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		renewalCSRName = "csr-b9q4z"
 		// bootstrapUser is the user of a bootstrap token of BYOH.
 		bootstrapUser = "system:bootstrap:abcdef"
+		// tokenSecretName is the Secret of the bootstrap token of
+		// bootstrapUser.
+		tokenSecretName = "bootstrap-token-abcdef"
+		// csrUID is the UID of the CSRs, which the fake clientset does not
+		// set.
+		csrUID = "csr-uid"
 	)
 	var (
 		hostUser        = "byoh:host:" + hostNamespace + ":" + hostName
@@ -55,6 +64,7 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 	reconcileCSR := func(csrBuilder *builder.CertificateSigningRequestBuilder) *certv1.CertificateSigningRequest {
 		csr, err := csrBuilder.Build()
 		Expect(err).NotTo(HaveOccurred())
+		csr.UID = csrUID
 		_, err = clientSetFake.CertificatesV1().CertificateSigningRequests().Create(ctx, csr, v1.CreateOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(func() {
@@ -75,8 +85,45 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		Status: corev1.ConditionTrue,
 	}
 
+	// getToken returns the Secret of the bootstrap token of bootstrapUser.
+	getToken := func() (*corev1.Secret, error) {
+		return clientSetFake.CoreV1().Secrets("kube-system").Get(ctx, tokenSecretName, v1.GetOptions{})
+	}
+	// updateToken changes the Secret of the bootstrap token of bootstrapUser.
+	updateToken := func(mutate func(*corev1.Secret)) {
+		token, err := getToken()
+		Expect(err).NotTo(HaveOccurred())
+		mutate(token)
+		_, err = clientSetFake.CoreV1().Secrets("kube-system").Update(ctx, token, v1.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+	}
+
 	BeforeEach(func() {
 		ctx = context.Background()
+
+		// The bootstrap token of bootstrapUser, which the BootstrapKubeconfig
+		// controller binds to the host of the CSR.
+		token := &corev1.Secret{
+			ObjectMeta: v1.ObjectMeta{
+				Name:      tokenSecretName,
+				Namespace: "kube-system",
+				Annotations: map[string]string{
+					infrastructurev1beta1.BootstrapTokenHostNamespaceAnnotation: hostNamespace,
+					infrastructurev1beta1.BootstrapTokenHostNameAnnotation:      hostName,
+				},
+			},
+			Type: "bootstrap.kubernetes.io/token",
+			Data: map[string][]byte{
+				"token-id":     []byte("abcdef"),
+				"token-secret": []byte("0123456789abcdef"),
+			},
+		}
+		_, err := clientSetFake.CoreV1().Secrets("kube-system").Create(ctx, token, v1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() {
+			err := clientSetFake.CoreV1().Secrets("kube-system").Delete(ctx, tokenSecretName, v1.DeleteOptions{})
+			Expect(client.IgnoreNotFound(err)).To(Succeed())
+		})
 	})
 
 	It("should return error for non-existent CSR", func() {
@@ -223,6 +270,7 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 
 		csr, err := hostCSR().Build()
 		Expect(err).NotTo(HaveOccurred())
+		csr.UID = csrUID
 		_, err = clientSetFake.CertificatesV1().CertificateSigningRequests().Create(ctx, csr, v1.CreateOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(func() {
@@ -274,5 +322,195 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		updated, err := clientSetFake.CertificatesV1().CertificateSigningRequests().Get(ctx, csr.Name, v1.GetOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(updated.Status.Conditions).To(ConsistOf(approvedBefore))
+	})
+
+	Context("When it checks the bootstrap token of the requester", func() {
+		It("should mark the bootstrap token used for the CSR when it approves the CSR", func() {
+			csr := reconcileCSR(hostCSR())
+			Expect(csr.Status.Conditions).To(ConsistOf(approved))
+
+			token, err := getToken()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(token.Annotations).To(HaveKeyWithValue(infrastructurev1beta1.BootstrapTokenCSRUIDAnnotation, csrUID))
+		})
+
+		It("should approve the CSR again when the bootstrap token has been marked used for it", func() {
+			// The approval failed after the token was marked.
+			updateToken(func(token *corev1.Secret) {
+				token.Annotations[infrastructurev1beta1.BootstrapTokenCSRUIDAnnotation] = csrUID
+			})
+			csr := reconcileCSR(hostCSR())
+			Expect(csr.Status.Conditions).To(ConsistOf(approved))
+		})
+
+		DescribeTable("should deny the CSR when the bootstrap token is not for the host",
+			func(mutate func(*corev1.Secret), message string) {
+				if mutate == nil {
+					Expect(clientSetFake.CoreV1().Secrets("kube-system").Delete(ctx, tokenSecretName, v1.DeleteOptions{})).To(Succeed())
+				} else {
+					updateToken(mutate)
+				}
+				before, _ := getToken()
+
+				csr := reconcileCSR(hostCSR())
+				Expect(csr.Status.Conditions).To(HaveLen(1))
+				Expect(csr.Status.Conditions[0].Type).To(Equal(certv1.CertificateDenied))
+				Expect(csr.Status.Conditions[0].Reason).To(Equal("ByohCSRInvalid"))
+				Expect(csr.Status.Conditions[0].Message).To(ContainSubstring(message))
+
+				// The token is not marked used for a denied CSR.
+				after, _ := getToken()
+				Expect(after).To(Equal(before))
+			},
+			Entry("when the token is not found", nil, "the bootstrap token abcdef of the requester is not found"),
+			Entry("when the token is not bound to a host", func(token *corev1.Secret) {
+				token.Annotations = nil
+			}, "the bootstrap token abcdef is not bound to a host"),
+			Entry("when the token is bound to another host", func(token *corev1.Secret) {
+				token.Annotations[infrastructurev1beta1.BootstrapTokenHostNameAnnotation] = "another-host"
+			}, "the bootstrap token abcdef is for the host my-namespace/another-host, not my-namespace/my-host"),
+			Entry("when the token is bound to the host of the name in another namespace", func(token *corev1.Secret) {
+				token.Annotations[infrastructurev1beta1.BootstrapTokenHostNamespaceAnnotation] = "another-namespace"
+			}, "the bootstrap token abcdef is for the host another-namespace/my-host, not my-namespace/my-host"),
+			Entry("when the token has been used for another CSR, such as the CSR of the same name deleted and created again", func(token *corev1.Secret) {
+				token.Annotations[infrastructurev1beta1.BootstrapTokenCSRUIDAnnotation] = "another-uid"
+			}, "the bootstrap token abcdef has been used for another CSR, whose UID is another-uid"),
+			Entry("when the Secret is not of a bootstrap token", func(token *corev1.Secret) {
+				token.Type = corev1.SecretTypeOpaque
+			}, "the Secret of the bootstrap token abcdef is not a bootstrap token"),
+			Entry("when the Secret is of another token", func(token *corev1.Secret) {
+				token.Data["token-id"] = []byte("ghijkl")
+			}, "the Secret of the bootstrap token abcdef is not a bootstrap token"),
+		)
+
+		It("should deny the CSR without a UID", func() {
+			csr, err := hostCSR().Build()
+			Expect(err).NotTo(HaveOccurred())
+			_, err = clientSetFake.CertificatesV1().CertificateSigningRequests().Create(ctx, csr, v1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(clientSetFake.CertificatesV1().CertificateSigningRequests().Delete(ctx, csr.Name, v1.DeleteOptions{})).To(Succeed())
+			})
+
+			_, err = byoAdmissionReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: csr.Name}})
+			Expect(err).NotTo(HaveOccurred())
+
+			updated, err := clientSetFake.CertificatesV1().CertificateSigningRequests().Get(ctx, csr.Name, v1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updated.Status.Conditions).To(HaveLen(1))
+			Expect(updated.Status.Conditions[0].Type).To(Equal(certv1.CertificateDenied))
+			Expect(updated.Status.Conditions[0].Message).To(Equal("the CSR has no UID"))
+		})
+
+		It("should deny the CSR of a requester that is not a valid bootstrap token", func() {
+			csr := reconcileCSR(hostCSR().WithRequester("system:bootstrap:ABC/../x", bootstrapGroups...))
+			Expect(csr.Status.Conditions).To(HaveLen(1))
+			Expect(csr.Status.Conditions[0].Type).To(Equal(certv1.CertificateDenied))
+			Expect(csr.Status.Conditions[0].Message).To(ContainSubstring("is not a bootstrap token"))
+		})
+
+		It("should return an error and not approve the CSR when it fails to mark the bootstrap token", func() {
+			reactionChain := clientSetFake.ReactionChain
+			DeferCleanup(func() {
+				clientSetFake.ReactionChain = reactionChain
+			})
+			clientSetFake.PrependReactor("update", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewConflict(corev1.Resource("secrets"), tokenSecretName, errors.New("the object has been modified"))
+			})
+
+			csr, err := hostCSR().Build()
+			Expect(err).NotTo(HaveOccurred())
+			csr.UID = csrUID
+			_, err = clientSetFake.CertificatesV1().CertificateSigningRequests().Create(ctx, csr, v1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(clientSetFake.CertificatesV1().CertificateSigningRequests().Delete(ctx, csr.Name, v1.DeleteOptions{})).To(Succeed())
+			})
+
+			_, err = byoAdmissionReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: csr.Name}})
+			Expect(err).To(HaveOccurred())
+
+			updated, err := clientSetFake.CertificatesV1().CertificateSigningRequests().Get(ctx, csr.Name, v1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updated.Status.Conditions).To(BeEmpty())
+		})
+	})
+
+	Context("When the CSR of a host is approved", func() {
+		// reconcileApprovedCSR creates the CSR approved, with the certificate
+		// when issued is true, and reconciles it.
+		reconcileApprovedCSR := func(issued bool) {
+			csr, err := hostCSR().Build()
+			Expect(err).NotTo(HaveOccurred())
+			csr.UID = csrUID
+			csr.Status.Conditions = append(csr.Status.Conditions, approved)
+			if issued {
+				csr.Status.Certificate = []byte("certificate")
+			}
+			_, err = clientSetFake.CertificatesV1().CertificateSigningRequests().Create(ctx, csr, v1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(clientSetFake.CertificatesV1().CertificateSigningRequests().Delete(ctx, csr.Name, v1.DeleteOptions{})).To(Succeed())
+			})
+
+			_, err = byoAdmissionReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: csr.Name}})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		// createByoHost creates the ByoHost of the host, and waits until the
+		// cache of the reconciler has it.
+		createByoHost := func() {
+			k8sClientUncached, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
+			Expect(err).NotTo(HaveOccurred())
+			namespace := &corev1.Namespace{ObjectMeta: v1.ObjectMeta{Name: hostNamespace}}
+			if err := k8sClientUncached.Create(ctx, namespace); err != nil {
+				Expect(apierrors.IsAlreadyExists(err)).To(BeTrue(), "%v", err)
+			}
+			byoHost := &infrastructurev1beta1.ByoHost{ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: hostNamespace}}
+			Expect(k8sClientUncached.Create(ctx, byoHost)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(k8sClientUncached.Delete(ctx, byoHost)).To(Succeed())
+			})
+			WaitForObjectsToBePopulatedInCache(byoHost)
+		}
+
+		BeforeEach(func() {
+			updateToken(func(token *corev1.Secret) {
+				token.Annotations[infrastructurev1beta1.BootstrapTokenCSRUIDAnnotation] = csrUID
+			})
+		})
+
+		It("should delete the bootstrap token once the certificate is issued and the ByoHost of the host exists", func() {
+			createByoHost()
+			reconcileApprovedCSR(true)
+
+			_, err := getToken()
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "%v", err)
+		})
+
+		It("should keep the bootstrap token while the ByoHost of the host does not exist", func() {
+			reconcileApprovedCSR(true)
+
+			_, err := getToken()
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("should keep the bootstrap token until the certificate is issued", func() {
+			createByoHost()
+			reconcileApprovedCSR(false)
+
+			_, err := getToken()
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("should keep the bootstrap token that has been used for another CSR", func() {
+			updateToken(func(token *corev1.Secret) {
+				token.Annotations[infrastructurev1beta1.BootstrapTokenCSRUIDAnnotation] = "another-uid"
+			})
+			createByoHost()
+			reconcileApprovedCSR(true)
+
+			_, err := getToken()
+			Expect(err).NotTo(HaveOccurred())
+		})
 	})
 })

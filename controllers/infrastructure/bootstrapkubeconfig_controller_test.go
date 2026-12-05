@@ -5,12 +5,14 @@ package controllers_test
 
 import (
 	"context"
+	"strings"
 
 	b64 "encoding/base64"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	infrav1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -52,6 +54,7 @@ var _ = Describe("Controllers/BoottrapKubeconfigController", func() {
 					APIServer:                testServer,
 					InsecureSkipTLSVerify:    false,
 					CertificateAuthorityData: b64.StdEncoding.EncodeToString([]byte(testCAData)),
+					HostName:                 "test-host",
 				},
 				Status: infrav1.BootstrapKubeconfigStatus{},
 			}
@@ -94,6 +97,16 @@ var _ = Describe("Controllers/BoottrapKubeconfigController", func() {
 			caDataFromStatus := bootstrapKubeconfigFileData.Clusters[infrav1.DefaultClusterName].CertificateAuthorityData
 			Expect(string(caDataFromStatus)).To(Equal(testCAData))
 
+			// The bootstrap token is bound to the host of the BootstrapKubeconfig.
+			tokenID, _, found := strings.Cut(bootstrapKubeconfigFileData.AuthInfos[infrav1.DefaultAuth].Token, ".")
+			Expect(found).To(BeTrue())
+			token := &corev1.Secret{}
+			Expect(k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "bootstrap-token-" + tokenID}, token)).To(Succeed())
+			Expect(token.Annotations).To(Equal(map[string]string{
+				infrav1.BootstrapTokenHostNamespaceAnnotation: "default",
+				infrav1.BootstrapTokenHostNameAnnotation:      "test-host",
+			}))
+			Expect(string(token.Data["auth-extra-groups"])).To(Equal(infrav1.BootstrapTokenExtraGroups))
 		})
 
 		AfterEach(func() {

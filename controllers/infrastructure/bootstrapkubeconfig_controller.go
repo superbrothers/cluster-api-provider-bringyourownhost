@@ -62,7 +62,9 @@ func (r *BootstrapKubeconfigReconciler) Reconcile(ctx context.Context, req ctrl.
 		return ctrl.Result{}, err
 	}
 
-	bootstrapKubeconfigSecret, err := bootstraptoken.GenerateSecretFromBootstrapToken(tokenStr, ttl)
+	// The token is bound to the host of the BootstrapKubeconfig, in its
+	// namespace.
+	bootstrapKubeconfigSecret, err := bootstraptoken.GenerateSecretFromBootstrapToken(tokenStr, ttl, bootstrapKubeconfig.Namespace, bootstrapKubeconfig.Spec.HostName)
 	if err != nil {
 		return ctrl.Result{}, err
 	}

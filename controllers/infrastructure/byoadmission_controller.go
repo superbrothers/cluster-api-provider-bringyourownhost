@@ -18,10 +18,16 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	clientset "k8s.io/client-go/kubernetes"
+	bootstrapapi "k8s.io/cluster-bootstrap/token/api"
+	bootstraputil "k8s.io/cluster-bootstrap/token/util"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -57,12 +63,19 @@ var hostCSRUsages = [][]certv1.KeyUsage{
 
 // ByoAdmissionReconciler reconciles a ByoAdmission object
 type ByoAdmissionReconciler struct {
+	// ClientSet reads and approves the CSRs, and reads, marks and deletes the
+	// Secrets of the bootstrap tokens, from the API server.
 	ClientSet clientset.Interface
+	// Client reads the ByoHosts, to delete the bootstrap token of a host once
+	// the host has registered.
+	Client client.Client
 }
 
 //+kubebuilder:rbac:groups=certificates.k8s.io,resources=certificatesigningrequests,verbs=create;get;list;watch
 //+kubebuilder:rbac:groups=certificates.k8s.io,resources=certificatesigningrequests/approval,verbs=update
 //+kubebuilder:rbac:groups=certificates.k8s.io,resources=signers,resourceNames=kubernetes.io/kube-apiserver-client,verbs=approve
+//+kubebuilder:rbac:groups="",resources=secrets,verbs=get;update;delete
+//+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=byohosts,verbs=get;list;watch
 
 // Reconcile approves the CSRs of the agents, and denies the other CSRs that
 // bootstrap tokens of BYOH or hosts request.
@@ -75,23 +88,22 @@ func (r *ByoAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	csr, err := r.ClientSet.CertificatesV1().CertificateSigningRequests().Get(ctx, req.NamespacedName.Name, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			logger.Error(err, "CertificateSigningRequest not found, won't reconcile")
+			// The ByoHost watch requests the CSRs of the hosts, which have
+			// been deleted after they were issued.
+			logger.Info("CertificateSigningRequest not found, won't reconcile")
 			return reconcile.Result{}, nil
 		}
 		return reconcile.Result{}, err
 	}
 
 	// Check if the CSR is already approved or denied
-	csrApproved := checkCSRCondition(csr.Status.Conditions, certv1.CertificateApproved)
-	csrDenied := checkCSRCondition(csr.Status.Conditions, certv1.CertificateDenied)
-	if csrApproved || csrDenied {
-		if csrApproved {
-			logger.Info("CertificateSigningRequest is already approved", "CSR", csr.Name)
-		}
-		if csrDenied {
-			logger.Info("CertificateSigningRequest is already denied", "CSR", csr.Name)
-		}
+	if checkCSRCondition(csr.Status.Conditions, certv1.CertificateDenied) {
+		logger.Info("CertificateSigningRequest is already denied", "CSR", csr.Name)
 		return ctrl.Result{}, nil
+	}
+	if checkCSRCondition(csr.Status.Conditions, certv1.CertificateApproved) {
+		logger.Info("CertificateSigningRequest is already approved", "CSR", csr.Name)
+		return ctrl.Result{}, r.deleteUsedBootstrapToken(ctx, csr)
 	}
 
 	// Denying a CSR also needs the permission to approve for its signer, which
@@ -107,7 +119,11 @@ func (r *ByoAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		Status: corev1.ConditionTrue,
 		Reason: hostCSRApprovedReason,
 	}
-	if invalid := validateHostCSR(csr); invalid != nil {
+	invalid, err := r.checkHostCSR(ctx, csr)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	if invalid != nil {
 		condition = certv1.CertificateSigningRequestCondition{
 			Type:    certv1.CertificateDenied,
 			Status:  corev1.ConditionTrue,
@@ -128,22 +144,38 @@ func (r *ByoAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	return ctrl.Result{}, nil
 }
 
-// validateHostCSR returns an error that tells why the CSR is not one that an
-// agent creates to register its host. The signer of the agents issues a
-// certificate of any subject that the approver approves, so the subject and
-// the requester have to be checked here.
-func validateHostCSR(csr *certv1.CertificateSigningRequest) error {
+// checkHostCSR returns why the CSR is not one that an agent creates to
+// register its host or renew its certificate, or an error to try again. When
+// the CSR is requested with a bootstrap token of BYOH, it checks that the
+// token is bound to the host and marks it used for the CSR.
+func (r *ByoAdmissionReconciler) checkHostCSR(ctx context.Context, csr *certv1.CertificateSigningRequest) (invalid, err error) {
+	namespace, hostName, invalid := validateHostCSR(csr)
+	if invalid != nil {
+		return invalid, nil
+	}
+	if !isBootstrapTokenOfBYOH(csr.Spec.Username, csr.Spec.Groups) {
+		return nil, nil
+	}
+	return r.useBootstrapToken(ctx, csr, namespace, hostName)
+}
+
+// validateHostCSR returns the namespace and the host name in the common name
+// of the CSR, or an error that tells why the CSR is not one that an agent
+// creates to register its host or renew its certificate. The signer of the
+// agents issues a certificate of any subject that the approver approves, so
+// the subject and the requester have to be checked here.
+func validateHostCSR(csr *certv1.CertificateSigningRequest) (namespace, hostName string, err error) {
 	if csr.Spec.SignerName != certv1.KubeAPIServerClientSignerName {
-		return fmt.Errorf("the signer must be %s, not %q", certv1.KubeAPIServerClientSignerName, truncate(csr.Spec.SignerName))
+		return "", "", fmt.Errorf("the signer must be %s, not %q", certv1.KubeAPIServerClientSignerName, truncate(csr.Spec.SignerName))
 	}
 	if !slices.ContainsFunc(hostCSRUsages, func(usages []certv1.KeyUsage) bool {
 		return sameUsages(usages, csr.Spec.Usages)
 	}) {
-		return fmt.Errorf("the usages must be one of %v, not %s", hostCSRUsages, truncate(fmt.Sprint(csr.Spec.Usages)))
+		return "", "", fmt.Errorf("the usages must be one of %v, not %s", hostCSRUsages, truncate(fmt.Sprint(csr.Spec.Usages)))
 	}
-	namespace, hostName, err := validateHostCSRRequest(csr.Spec.Request)
+	namespace, hostName, err = validateHostCSRRequest(csr.Spec.Request)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 
 	// An agent registers its host with a bootstrap token of BYOH, and then
@@ -152,12 +184,12 @@ func validateHostCSR(csr *certv1.CertificateSigningRequest) error {
 	// cannot get a certificate of another host. The name of the CSR is not
 	// checked, as the requester chooses it.
 	if isBootstrapTokenOfBYOH(csr.Spec.Username, csr.Spec.Groups) {
-		return nil
+		return namespace, hostName, nil
 	}
 	if host := infrav1.HostUsername(namespace, hostName); csr.Spec.Username == host && slices.Contains(csr.Spec.Groups, infrav1.HostsGroup) {
-		return nil
+		return namespace, hostName, nil
 	}
-	return fmt.Errorf("the requester %q must be a bootstrap token in the group %q, or the host of the common name in the group %q",
+	return "", "", fmt.Errorf("the requester %q must be a bootstrap token in the group %q, or the host of the common name in the group %q",
 		truncate(csr.Spec.Username), infrav1.BootstrapTokenExtraGroups, infrav1.HostsGroup)
 }
 
@@ -180,13 +212,124 @@ func requestedByAgent(obj client.Object) bool {
 	return slices.Contains(csr.Spec.Groups, infrav1.BootstrapTokenExtraGroups) || slices.Contains(csr.Spec.Groups, infrav1.HostsGroup)
 }
 
+// useBootstrapToken checks that the bootstrap token that requested the CSR is
+// bound to the host of the namespace and the host name in the common name, and
+// has not been used for another CSR, and marks it used for the CSR. It returns
+// why the CSR is invalid, or an error to try again.
+//
+// The token is marked with the UID of the CSR before the CSR is approved, so
+// that a second CSR of the token is denied even when the approval of the first
+// one fails, and the same CSR is approved again when it is reconciled again.
+// The UID tells the CSR from another CSR of the same name created after it is
+// deleted. The update fails with a conflict when the Secret has changed since
+// it was read, so two CSRs of a token cannot both mark it.
+func (r *ByoAdmissionReconciler) useBootstrapToken(ctx context.Context, csr *certv1.CertificateSigningRequest, namespace, hostName string) (invalid, err error) {
+	// The API server always sets the UID; check it so that a CSR without one
+	// does not match a token without the mark.
+	if csr.UID == "" {
+		return fmt.Errorf("the CSR has no UID"), nil
+	}
+	secret, invalid, err := r.getBootstrapTokenSecret(ctx, csr.Spec.Username)
+	if invalid != nil || err != nil {
+		return invalid, err
+	}
+	tokenID := string(secret.Data[bootstrapapi.BootstrapTokenIDKey])
+	boundNamespace := secret.Annotations[infrav1.BootstrapTokenHostNamespaceAnnotation]
+	boundHostName := secret.Annotations[infrav1.BootstrapTokenHostNameAnnotation]
+	if boundNamespace == "" || boundHostName == "" {
+		return fmt.Errorf("the bootstrap token %s is not bound to a host", tokenID), nil
+	}
+	if boundNamespace != namespace || boundHostName != hostName {
+		return fmt.Errorf("the bootstrap token %s is for the host %s/%s, not %s/%s",
+			tokenID, truncate(boundNamespace), truncate(boundHostName), namespace, hostName), nil
+	}
+	switch usedFor := secret.Annotations[infrav1.BootstrapTokenCSRUIDAnnotation]; usedFor {
+	case string(csr.UID):
+		return nil, nil
+	case "":
+	default:
+		return fmt.Errorf("the bootstrap token %s has been used for another CSR, whose UID is %s", tokenID, truncate(usedFor)), nil
+	}
+
+	secret.Annotations[infrav1.BootstrapTokenCSRUIDAnnotation] = string(csr.UID)
+	if _, err := r.ClientSet.CoreV1().Secrets(metav1.NamespaceSystem).Update(ctx, secret, metav1.UpdateOptions{}); err != nil {
+		return nil, fmt.Errorf("failed to mark the bootstrap token %s used for the CSR: %w", tokenID, err)
+	}
+	return nil, nil
+}
+
+// getBootstrapTokenSecret returns the Secret of the bootstrap token of the
+// username of a requester, or why the requester has no such token, or an
+// error to try again.
+func (r *ByoAdmissionReconciler) getBootstrapTokenSecret(ctx context.Context, username string) (secret *corev1.Secret, invalid, err error) {
+	tokenID, ok := strings.CutPrefix(username, bootstrapUsernamePrefix)
+	if !ok || !bootstraputil.IsValidBootstrapTokenID(tokenID) {
+		return nil, fmt.Errorf("the requester %q is not a bootstrap token", truncate(username)), nil
+	}
+	secret, err = r.ClientSet.CoreV1().Secrets(metav1.NamespaceSystem).Get(ctx, bootstraputil.BootstrapTokenSecretName(tokenID), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("the bootstrap token %s of the requester is not found", tokenID), nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get the bootstrap token %s: %w", tokenID, err)
+	}
+	if secret.Type != bootstrapapi.SecretTypeBootstrapToken || string(secret.Data[bootstrapapi.BootstrapTokenIDKey]) != tokenID {
+		return nil, fmt.Errorf("the Secret of the bootstrap token %s is not a bootstrap token", tokenID), nil
+	}
+	return secret, nil, nil
+}
+
+// deleteUsedBootstrapToken deletes the bootstrap token that the approved CSR
+// has used, once its certificate is issued and the ByoHost of the host
+// exists, so that nobody can use the token any more.
+//
+// The agent watches the CSR with the token until it gets the certificate, so
+// the token is not deleted when the CSR is approved. Then the agent creates the
+// ByoHost with its certificate. When the host registers again, the ByoHost
+// exists already, and the token is deleted when the certificate is issued; the
+// agent gets the certificate from the watch that it has opened before.
+func (r *ByoAdmissionReconciler) deleteUsedBootstrapToken(ctx context.Context, csr *certv1.CertificateSigningRequest) error {
+	logger := log.FromContext(ctx)
+	if len(csr.Status.Certificate) == 0 {
+		return nil
+	}
+	secret, invalid, err := r.getBootstrapTokenSecret(ctx, csr.Spec.Username)
+	if err != nil {
+		return err
+	}
+	// The token is not found when it has been deleted, or the requester is
+	// not a bootstrap token, for a CSR that someone else has approved.
+	if invalid != nil {
+		return nil
+	}
+	if secret.Annotations[infrav1.BootstrapTokenCSRUIDAnnotation] != string(csr.UID) {
+		return nil
+	}
+	host := types.NamespacedName{
+		Namespace: secret.Annotations[infrav1.BootstrapTokenHostNamespaceAnnotation],
+		Name:      secret.Annotations[infrav1.BootstrapTokenHostNameAnnotation],
+	}
+	if err = r.Client.Get(ctx, host, &infrav1.ByoHost{}); err != nil {
+		// The ByoHost watch reconciles the CSR again when it is created.
+		return client.IgnoreNotFound(err)
+	}
+
+	logger.Info("Deleting the bootstrap token that the host has used", "CSR", csr.Name, "byohost", host, "secret", secret.Name)
+	err = r.ClientSet.CoreV1().Secrets(metav1.NamespaceSystem).Delete(ctx, secret.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &secret.UID, ResourceVersion: &secret.ResourceVersion},
+	})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
 // validateHostCSRRequest returns the namespace and the host name in the
 // common name of the certificate request of the CSR, or an error that tells
 // why the request is not one of a host.
 //
-// The namespace in the common name is not checked against the bootstrap token
-// that requests the certificate, so a bootstrap token of BYOH can get a
-// certificate for any namespace until the tokens are bound to the hosts.
+// useBootstrapToken checks the namespace and the host name against the
+// bootstrap token that requests the certificate.
 func validateHostCSRRequest(pemRequest []byte) (namespace, hostName string, err error) {
 	block, _ := pem.Decode(pemRequest)
 	if block == nil || block.Type != "CERTIFICATE REQUEST" {
@@ -275,10 +418,46 @@ func checkCSRCondition(conditions []certv1.CertificateSigningRequestCondition, c
 	return false
 }
 
+// csrsForByoHost returns the reconcile requests for the approved bootstrap
+// CSRs of the given ByoHost, so that ByoAdmission deletes the bootstrap token
+// once the ByoHost is created.
+func (r *ByoAdmissionReconciler) csrsForByoHost(ctx context.Context, o client.Object) []reconcile.Request {
+	logger := log.FromContext(ctx)
+	var csrList certv1.CertificateSigningRequestList
+	if err := r.Client.List(ctx, &csrList); err != nil {
+		logger.Error(err, "failed to list CSRs for ByoHost", "byohost", types.NamespacedName{Namespace: o.GetNamespace(), Name: o.GetName()})
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range csrList.Items {
+		csr := &csrList.Items[i]
+		if !isBootstrapTokenOfBYOH(csr.Spec.Username, csr.Spec.Groups) {
+			continue
+		}
+		if !checkCSRCondition(csr.Status.Conditions, certv1.CertificateApproved) {
+			continue
+		}
+		namespace, hostName, err := validateHostCSRRequest(csr.Spec.Request)
+		if err != nil || namespace != o.GetNamespace() || hostName != o.GetName() {
+			continue
+		}
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: csr.Name}})
+	}
+	return requests
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *ByoAdmissionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&certv1.CertificateSigningRequest{}).
-		WithEventFilter(predicate.NewPredicateFuncs(requestedByAgent)).
+		For(&certv1.CertificateSigningRequest{}, builder.WithPredicates(predicate.NewPredicateFuncs(requestedByAgent))).
+		// Reconcile the CSRs of a host when its ByoHost is created, to delete
+		// the bootstrap token that the host has used. The updates of the
+		// ByoHosts are not needed.
+		Watches(&infrav1.ByoHost{}, handler.EnqueueRequestsFromMapFunc(r.csrsForByoHost), builder.WithPredicates(predicate.Funcs{
+			CreateFunc:  func(event.CreateEvent) bool { return true },
+			UpdateFunc:  func(event.UpdateEvent) bool { return false },
+			DeleteFunc:  func(event.DeleteEvent) bool { return false },
+			GenericFunc: func(event.GenericEvent) bool { return false },
+		})).
 		Complete(r)
 }

@@ -13,14 +13,15 @@ sequenceDiagram
     participant BYOH as BYOH controller manager
     participant KCM as kube-controller-manager
     participant Agent as Agent on the host
-    Admin->>API: Create a BootstrapKubeconfig
-    BYOH->>API: Create a bootstrap token, and write a bootstrap kubeconfig to the status
+    Admin->>API: Create a BootstrapKubeconfig for <hostname> in <namespace>
+    BYOH->>API: Create a bootstrap token bound to the host, and write a bootstrap kubeconfig to the status
     Admin->>Agent: Copy the bootstrap kubeconfig to the host
     Agent->>API: Create a CSR byoh-csr-<namespace>.<hostname>-<random> with the bootstrap token
-    BYOH->>API: Check the CSR, and approve or deny it
+    BYOH->>API: Check the CSR and the bootstrap token, mark the token used, and approve or deny the CSR
     KCM->>API: Sign the approved CSR
     Agent->>Agent: Keep the certificate in ~/.byoh/pki, and write ~/.byoh/config
     Agent->>API: Register the ByoHost <hostname> in <namespace> with the certificate
+    BYOH->>API: Delete the bootstrap token
     Agent->>API: Before the certificate expires, renew it with a CSR with the certificate
 ```
 
@@ -28,7 +29,7 @@ sequenceDiagram
 
 ### 1. Create a BootstrapKubeconfig
 
-Create a BootstrapKubeconfig for each host:
+Create a BootstrapKubeconfig for each host, in the namespace where the host registers its ByoHost (the namespace of `--namespace` of the agent):
 
 ```yaml
 apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
@@ -37,6 +38,8 @@ metadata:
   name: bootstrap-kubeconfig-host1
   namespace: default
 spec:
+  # The hostname of the host, which becomes the name of its ByoHost. It cannot be changed.
+  hostName: host1
   # The address of the API server of the management cluster that the host can reach.
   apiserver: https://192.168.0.10:6443
   # The CA certificates of the API server, PEM encoded and then base64 encoded,
@@ -51,6 +54,7 @@ The BYOH controller manager creates a bootstrap token for the BootstrapKubeconfi
 - The token is a Secret `bootstrap-token-<token ID>` of the type `bootstrap.kubernetes.io/token` in the namespace `kube-system`.
 - It expires 30 minutes after it is created, and it is not created again. When it has expired, create a new BootstrapKubeconfig.
 - It is valid for authentication (and for signing, which BYOH does not use), and adds the group `system:bootstrappers:byoh` to the user of the token.
+- It is bound to the host: the annotations `byoh.infrastructure.cluster.x-k8s.io/host-namespace` and `byoh.infrastructure.cluster.x-k8s.io/host-name` of the Secret have the namespace of the BootstrapKubeconfig and `spec.hostName`.
 
 The controller writes a kubeconfig that authenticates with the token to `status.bootstrapKubeconfigData`. Its server and CA are the ones in the spec.
 
@@ -58,7 +62,7 @@ The controller writes a kubeconfig that authenticates with the token to `status.
 kubectl get bootstrapkubeconfig bootstrap-kubeconfig-host1 -n default -o=jsonpath='{.status.bootstrapKubeconfigData}' > bootstrap-kubeconfig-host1.conf
 ```
 
-The token is not bound to a host: anyone who has it can register a host of any name until it expires. Copy the bootstrap kubeconfig only to the host that it is for, and start the agent right away.
+The token can get the certificate of this host only, and only once (see [3. The CSR is approved](#3-the-csr-is-approved)). Anyone who has the token can still get the certificate of this host before the host does, so copy the bootstrap kubeconfig only to the host that it is for, and start the agent right away.
 
 ### 2. Start the agent with the bootstrap kubeconfig
 
@@ -99,11 +103,13 @@ The signer `kubernetes.io/kube-apiserver-client` issues a client certificate of 
 - The request is signed with its key.
 - The subject has exactly two attributes: the organization `byoh:hosts` and the common name `byoh:host:<namespace>:<name>`, where `<namespace>` is a valid name of a namespace (a DNS label) and `<name>` is a lowercase DNS subdomain.
 - The request has no subject alternative names.
-- The requester is a bootstrap token of BYOH, which registers a host: its groups include `system:bootstrappers:byoh`, and its username starts with `system:bootstrap:`. Or the requester is the host of the common name, which renews its certificate: its username is the common name, and its groups include `byoh:hosts`. A host cannot get a certificate of another host.
+- The requester is one of the following:
+  - A bootstrap token of BYOH, which registers a host: its groups include `system:bootstrappers:byoh`, its username starts with `system:bootstrap:`, the Secret of the bootstrap token exists and binds the token to the namespace and the name in the common name, and the token has not been used for another CSR. Before ByoAdmission approves a CSR, it marks the token with the UID of the CSR in the annotation `byoh.infrastructure.cluster.x-k8s.io/csr-uid`, and denies the other CSRs of the token.
+  - The host of the common name, which renews its certificate: its username is the common name, and its groups include `byoh:hosts`. A host cannot get a certificate of another host.
 
 ByoAdmission denies the other CSRs of these requesters with the reason `ByohCSRInvalid` and a message that tells what failed. It leaves alone the CSRs of the other requesters and of the other signers, and the CSRs that are already approved or denied.
 
-ByoAdmission does not check the namespace in the common name against the bootstrap token yet, so any bootstrap token of BYOH can get a certificate for any namespace (see [Current limitations](#current-limitations)).
+Once the certificate is issued and the ByoHost of the host exists, ByoAdmission deletes the bootstrap token, so that it cannot be used any more. When a host registers for the first time, its agent creates the ByoHost with the certificate, and the token is deleted then. When a host registers again, the ByoHost exists already, and the token is deleted as soon as the certificate is issued; the agent gets the certificate from the watch that it has opened before. A token that ByoAdmission does not delete, for example because the ByoHost is never created, expires 30 minutes after it is created.
 
 kube-controller-manager signs an approved CSR. The certificate is valid for `expirationSeconds`, up to the `--cluster-signing-duration` of kube-controller-manager (one year by default).
 
@@ -126,12 +132,19 @@ kubectl get csr <name> -o jsonpath='{.spec.username}{"\n"}{.spec.groups}{"\n"}{.
 # The subject: only O=byoh:hosts and CN=byoh:host:<namespace>:<hostname>, with the namespace where you register
 # this host, and no subject alternative names.
 kubectl get csr <name> -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -text
+# For a registration with a bootstrap token: the token ID is the part of the username after system:bootstrap:.
+# Its annotations must have the namespace and the hostname of the common name.
+kubectl -n kube-system get secret bootstrap-token-<token ID> -o jsonpath='{.metadata.annotations}{"\n"}'
 kubectl certificate approve <name>
 ```
 
 The agent waits up to 15 minutes for the certificate of a renewal, and then creates another CSR. Approve the latest one.
 
-Deny a CSR that you do not expect with `kubectl certificate deny`.
+Deny a CSR that you do not expect with `kubectl certificate deny`. Without ByoAdmission, nothing marks the tokens used or deletes them, so approve only one CSR for each token, and delete the token once the host has registered:
+
+```shell
+kubectl -n kube-system delete secret bootstrap-token-<token ID>
+```
 
 ### 4. The agent registers the ByoHost
 
@@ -147,7 +160,7 @@ The identity in the certificate includes the namespace of `--namespace`, so the 
 
 The agent does not start when its certificate is for another namespace or hostname than `--namespace` and the hostname of the host, as it cannot renew the certificate for them.
 
-To register the host again from the start, for example after its certificate has expired or to change `--namespace`, stop the agent, remove `~/.byoh`, and start the agent with a new bootstrap kubeconfig. With the package:
+To register the host again from the start, for example after its certificate has expired or to change `--namespace`, stop the agent, remove `~/.byoh`, and start the agent with the bootstrap kubeconfig of a new BootstrapKubeconfig for the host, in the namespace of `--namespace`. The bootstrap token of the previous registration cannot be used again. With the package:
 
 ```shell
 sudo systemctl stop byoh-hostagent
@@ -192,8 +205,9 @@ When the certificate has expired, for example after the host was off for a long 
 ## Operating securely
 
 - Create a BootstrapKubeconfig for each host just before you start its agent, and copy its bootstrap kubeconfig only to that host. Remove the file from the host after the registration (`sudo rm /etc/byoh-hostagent/bootstrap-kubeconfig` with the package). The agent renews the certificate with the certificate itself, not with the bootstrap kubeconfig.
+- Let only the administrators create BootstrapKubeconfigs and read them. Whoever can create a BootstrapKubeconfig in a namespace can get the certificate of a host of any name in that namespace, including the name of a registered host, whose ByoHost the new host then takes over. This is how a host registers again.
 - Keep `~/.byoh` on the host readable only by root. `~/.byoh/pki` has the private keys of the host.
-- Delete the BootstrapKubeconfigs that you no longer need, as their status keeps the token. Deleting a BootstrapKubeconfig does not delete its token. An expired token can no longer be used, and the token cleaner of kube-controller-manager deletes it if it is enabled (kubeadm enables it). To revoke a token before it expires, delete its Secret. The token ID is the part of the token before the dot:
+- Delete the BootstrapKubeconfigs that you no longer need, as their status keeps the token. Deleting a BootstrapKubeconfig does not delete its token. ByoAdmission deletes a token once its host has registered with it, and a token that has not been used stays until it expires. An expired token can no longer be used, and the token cleaner of kube-controller-manager deletes it if it is enabled (kubeadm enables it). To revoke a token before it expires, delete its Secret. The token ID is the part of the token before the dot:
 
   ```shell
   kubectl -n kube-system delete secret bootstrap-token-<token ID>
@@ -212,5 +226,4 @@ When the certificate has expired, for example after the host was off for a long 
 
 The following are known, and are planned to be changed:
 
-- A host can get all the Secrets in all namespaces, and list all the ByoHosts. A compromised host can read the bootstrap data of the other hosts, which their ByoHosts refer to in `spec.bootstrapSecret`. In a self-hosted management cluster, it can also read `<cluster>-kubeconfig`, which is the administrator kubeconfig of the management cluster itself. Planned: let a host read only the Secrets of its own ByoHost.
-- A bootstrap token of BYOH can get a certificate of any host name in any namespace, including the names of registered hosts. Planned: bind each bootstrap token to a namespace and a host name for one use, and deny the CSRs for the names of registered hosts.
+- A host can get all the Secrets in all namespaces, and list all the ByoHosts. A compromised host can read the bootstrap data of the other hosts, which their ByoHosts refer to in `spec.bootstrapSecret`. In a self-hosted management cluster, it can also read `<cluster>-kubeconfig`, which is the administrator kubeconfig of the management cluster itself. It can also read the Secret of the bootstrap token of another host whose token ID it knows, and get the certificate of that host with the token before that host does. Planned: let a host read only the Secrets of its own ByoHost.

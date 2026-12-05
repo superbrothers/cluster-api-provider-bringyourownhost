@@ -25,6 +25,19 @@ const (
 
 	// BootstrapTokenExtraGroups is the byoh group that has access to create CertificateSigningRequest
 	BootstrapTokenExtraGroups = "system:bootstrappers:byoh"
+
+	// BootstrapTokenHostNamespaceAnnotation and BootstrapTokenHostNameAnnotation
+	// are the annotations of the Secret of a bootstrap token of BYOH with the
+	// namespace and the name of the ByoHost of the host that the token is for.
+	// ByoAdmission approves a CSR of the token only for that host.
+	BootstrapTokenHostNamespaceAnnotation = "byoh.infrastructure.cluster.x-k8s.io/host-namespace" //nolint:gosec // An annotation key, not a credential.
+	BootstrapTokenHostNameAnnotation      = "byoh.infrastructure.cluster.x-k8s.io/host-name"      //nolint:gosec // An annotation key, not a credential.
+
+	// BootstrapTokenCSRUIDAnnotation is the annotation of the Secret of a
+	// bootstrap token of BYOH with the UID of the CSR that ByoAdmission has
+	// approved for the token. A token is used for one CSR only, and the UID
+	// tells the CSR from another one of the same name created later.
+	BootstrapTokenCSRUIDAnnotation = "byoh.infrastructure.cluster.x-k8s.io/csr-uid" //nolint:gosec // An annotation key, not a credential.
 )
 
 // BootstrapKubeconfigSpec defines the desired state of BootstrapKubeconfig
@@ -39,6 +52,16 @@ type BootstrapKubeconfigSpec struct {
 
 	// CertificateAuthorityData contains PEM-encoded certificate authority certificates.
 	CertificateAuthorityData string `json:"certificate-authority-data"`
+
+	// HostName is the name of the host that registers with the bootstrap
+	// kubeconfig, which is also the name of its ByoHost in the namespace of the
+	// BootstrapKubeconfig. The bootstrap token is bound to the host: it can
+	// get the certificate of that host only, and only once. It cannot be
+	// changed.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	HostName string `json:"hostName"`
 }
 
 // BootstrapKubeconfigStatus defines the observed state of BootstrapKubeconfig
@@ -51,6 +74,7 @@ type BootstrapKubeconfigStatus struct {
 
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
+//+kubebuilder:printcolumn:name="HostName",type="string",JSONPath=".spec.hostName"
 //+kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 
 // BootstrapKubeconfig is the Schema for the bootstrapkubeconfigs API

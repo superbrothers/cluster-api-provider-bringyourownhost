@@ -8,7 +8,9 @@ import (
 	b64 "encoding/base64"
 	"encoding/pem"
 	"net/url"
+	"strings"
 
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -42,9 +44,14 @@ func (*bootstrapKubeconfigValidator) ValidateCreate(_ context.Context, r *Bootst
 }
 
 // ValidateUpdate implements admission.Validator so a webhook will be registered for the type
-func (*bootstrapKubeconfigValidator) ValidateUpdate(_ context.Context, _, r *BootstrapKubeconfig) (admission.Warnings, error) {
+func (*bootstrapKubeconfigValidator) ValidateUpdate(_ context.Context, old, r *BootstrapKubeconfig) (admission.Warnings, error) {
 	bootstrapkubeconfiglog.Info("validate update", "name", r.Name)
 
+	// The bootstrap token of the BootstrapKubeconfig is bound to the host when
+	// it is created.
+	if r.Spec.HostName != old.Spec.HostName {
+		return nil, field.Forbidden(field.NewPath("spec").Child("hostName"), "the host name cannot be changed, as the bootstrap token is bound to it; create another BootstrapKubeconfig instead")
+	}
 	return nil, r.validate()
 }
 
@@ -59,8 +66,20 @@ func (r *BootstrapKubeconfig) validate() error {
 	if err := r.validateAPIServer(); err != nil {
 		return err
 	}
+	if err := r.validateHostName(); err != nil {
+		return err
+	}
 
 	return r.validateCAData()
+}
+
+// validateHostName checks that the host name is a valid name of a ByoHost, a
+// lowercase DNS subdomain.
+func (r *BootstrapKubeconfig) validateHostName() error {
+	if errs := validation.IsDNS1123Subdomain(r.Spec.HostName); len(errs) > 0 {
+		return field.Invalid(field.NewPath("spec").Child("hostName"), r.Spec.HostName, "the host name must be a valid name of a ByoHost: "+strings.Join(errs, ", "))
+	}
+	return nil
 }
 
 func (r *BootstrapKubeconfig) validateAPIServer() error {

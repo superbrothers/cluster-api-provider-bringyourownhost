@@ -192,6 +192,7 @@ func main() {
 	if os.Getenv("MANUAL_CSR_APPROVAL") != "enable" {
 		if err = (&byohcontrollers.ByoAdmissionReconciler{
 			ClientSet: clientset.NewForConfigOrDie(ctrl.GetConfigOrDie()),
+			Client:    mgr.GetClient(),
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "ByoAdmission")
 			os.Exit(1)
