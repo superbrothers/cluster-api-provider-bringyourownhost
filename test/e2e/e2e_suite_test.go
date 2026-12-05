@@ -44,6 +44,17 @@ const (
 	// and to.
 	KubernetesVersionUpgradeFrom = "KUBERNETES_VERSION_UPGRADE_FROM"
 	KubernetesVersionUpgradeTo   = "KUBERNETES_VERSION_UPGRADE_TO"
+
+	// controllerImageEnv is the variable of the image of the manager of BYOH.
+	// make test-e2e sets it to the image that it builds with the ID of the
+	// working tree in its tag.
+	controllerImageEnv = "E2E_CONTROLLER_IMAGE"
+	// configControllerImage is the image of the manager of BYOH in the e2e
+	// config and in the kustomization of the manager, which
+	// controllerImageEnv replaces.
+	configControllerImage = "ghcr.io/superbrothers/cluster-api-byoh-controller:dev"
+	// byohProviderName is the name of the provider of BYOH in the e2e config.
+	byohProviderName = "byoh"
 )
 
 // Test suite flags
@@ -114,6 +125,9 @@ var _ = SynchronizedBeforeSuite(func() []byte {
 
 	Byf("Creating a clusterctl local repository into %q", artifactFolder)
 	clusterctlConfigPath = createClusterctlLocalRepository(e2eConfig, filepath.Join(artifactFolder, "repository"))
+	if image := os.Getenv(controllerImageEnv); image != "" {
+		expectControllerImageInRepository(filepath.Join(artifactFolder, "repository"), image)
+	}
 
 	By("Setting up the bootstrap cluster")
 	bootstrapClusterProvider, bootstrapClusterProxy = setupBootstrapCluster(e2eConfig, scheme, useExistingCluster, existingClusterKubeConfig)
@@ -208,7 +222,52 @@ func loadE2EConfig(configPath string) *clusterctl.E2EConfig {
 	config := clusterctl.LoadE2EConfig(context.TODO(), clusterctl.LoadE2EConfigInput{ConfigPath: configPath})
 	Expect(config).NotTo(BeNil(), "Failed to load E2E config from %s", configPath)
 
+	if image := os.Getenv(controllerImageEnv); image != "" {
+		setControllerImage(config, image)
+	}
 	return config
+}
+
+// setControllerImage replaces the image of the manager of BYOH in the config
+// with the given one: the image that the tests load into the management
+// cluster, and the image in the manifests of the provider, which the
+// kustomization of the manager sets to configControllerImage.
+func setControllerImage(config *clusterctl.E2EConfig, image string) {
+	var loaded, replaced bool
+	for i := range config.Images {
+		if config.Images[i].Name == configControllerImage {
+			config.Images[i].Name = image
+			loaded = true
+		}
+	}
+	for i := range config.Providers {
+		if config.Providers[i].Name != byohProviderName {
+			continue
+		}
+		for j := range config.Providers[i].Versions {
+			version := &config.Providers[i].Versions[j]
+			// After the replacements in the config, which may also replace
+			// another image with configControllerImage.
+			version.Replacements = append(version.Replacements, clusterctl.ComponentReplacement{Old: configControllerImage, New: image})
+			replaced = true
+		}
+	}
+	Expect(loaded).To(BeTrue(), "The e2e config does not load the image %s into the management cluster", configControllerImage)
+	Expect(replaced).To(BeTrue(), "The e2e config has no versions of the provider %s", byohProviderName)
+}
+
+// expectControllerImageInRepository checks that the manifests of BYOH in the
+// clusterctl local repository run the given image, as the manager would run
+// another image if the kustomization of the manager set another one.
+func expectControllerImageInRepository(repositoryFolder, image string) {
+	components, err := filepath.Glob(filepath.Join(repositoryFolder, "infrastructure-"+byohProviderName, "*", "components.yaml"))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(components).NotTo(BeEmpty(), "No manifests of %s in the clusterctl local repository %s", byohProviderName, repositoryFolder)
+	for _, path := range components {
+		data, err := os.ReadFile(path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(data)).To(ContainSubstring("image: "+image+"\n"), "The manifests in %s do not run the image %s", path, image)
+	}
 }
 
 func createClusterctlLocalRepository(config *clusterctl.E2EConfig, repositoryFolder string) string {
