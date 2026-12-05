@@ -21,7 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	clientset "k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -64,8 +64,8 @@ type ByoAdmissionReconciler struct {
 //+kubebuilder:rbac:groups=certificates.k8s.io,resources=certificatesigningrequests/approval,verbs=update
 //+kubebuilder:rbac:groups=certificates.k8s.io,resources=signers,resourceNames=kubernetes.io/kube-apiserver-client,verbs=approve
 
-// Reconcile approves the CSRs of the agents, and denies the other CSRs whose
-// names have the prefix of the agents.
+// Reconcile approves the CSRs of the agents, and denies the other CSRs that
+// bootstrap tokens of BYOH or hosts request.
 func (r *ByoAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var err error
 	logger := log.FromContext(ctx)
@@ -145,20 +145,39 @@ func validateHostCSR(csr *certv1.CertificateSigningRequest) error {
 	if err != nil {
 		return err
 	}
-	// One CSR per host: the name of the CSR is made of the namespace and the
-	// name in the common name, as the agent names it.
-	if name := infrav1.HostCSRName(namespace, hostName); csr.Name != name {
-		return fmt.Errorf("the name of the CSR must be %q for the common name, not %q", truncate(name), truncate(csr.Name))
-	}
 
-	// An agent registers its host with a bootstrap token of BYOH. It renews
-	// its certificate this way too for now; renewing with its own certificate
-	// will need a check that the requester is the host of the common name.
-	if !slices.Contains(csr.Spec.Groups, infrav1.BootstrapTokenExtraGroups) || !strings.HasPrefix(csr.Spec.Username, bootstrapUsernamePrefix) {
-		return fmt.Errorf("the requester %q must be a bootstrap token in the group %q",
-			truncate(csr.Spec.Username), infrav1.BootstrapTokenExtraGroups)
+	// An agent registers its host with a bootstrap token of BYOH, and then
+	// renews the certificate of the host with the certificate itself, as the
+	// kubelet does: the requester is the host of the common name. A host
+	// cannot get a certificate of another host. The name of the CSR is not
+	// checked, as the requester chooses it.
+	if isBootstrapTokenOfBYOH(csr.Spec.Username, csr.Spec.Groups) {
+		return nil
 	}
-	return nil
+	if host := infrav1.HostUsername(namespace, hostName); csr.Spec.Username == host && slices.Contains(csr.Spec.Groups, infrav1.HostsGroup) {
+		return nil
+	}
+	return fmt.Errorf("the requester %q must be a bootstrap token in the group %q, or the host of the common name in the group %q",
+		truncate(csr.Spec.Username), infrav1.BootstrapTokenExtraGroups, infrav1.HostsGroup)
+}
+
+// isBootstrapTokenOfBYOH returns whether the user of the username and the
+// groups is a bootstrap token of BYOH.
+func isBootstrapTokenOfBYOH(username string, groups []string) bool {
+	return slices.Contains(groups, infrav1.BootstrapTokenExtraGroups) && strings.HasPrefix(username, bootstrapUsernamePrefix)
+}
+
+// requestedByAgent returns whether the object is a CSR requested by an agent,
+// with a bootstrap token of BYOH or with the certificate of a host. The API
+// server sets the requester, so the requester cannot choose it. ByoAdmission
+// approves or denies only these CSRs, and leaves the others to their
+// approvers.
+func requestedByAgent(obj client.Object) bool {
+	csr, ok := obj.(*certv1.CertificateSigningRequest)
+	if !ok {
+		return false
+	}
+	return slices.Contains(csr.Spec.Groups, infrav1.BootstrapTokenExtraGroups) || slices.Contains(csr.Spec.Groups, infrav1.HostsGroup)
 }
 
 // validateHostCSRRequest returns the namespace and the host name in the
@@ -259,14 +278,7 @@ func checkCSRCondition(conditions []certv1.CertificateSigningRequestCondition, c
 // SetupWithManager sets up the controller with the Manager.
 func (r *ByoAdmissionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&certv1.CertificateSigningRequest{}).WithEventFilter(
-		// watch only BYOH created CSRs
-		predicate.Funcs{
-			CreateFunc: func(e event.CreateEvent) bool {
-				return strings.HasPrefix(e.Object.GetName(), infrav1.HostCSRNamePrefix)
-			},
-			UpdateFunc: func(e event.UpdateEvent) bool {
-				return strings.HasPrefix(e.ObjectOld.GetName(), infrav1.HostCSRNamePrefix)
-			}}).
+		For(&certv1.CertificateSigningRequest{}).
+		WithEventFilter(predicate.NewPredicateFuncs(requestedByAgent)).
 		Complete(r)
 }

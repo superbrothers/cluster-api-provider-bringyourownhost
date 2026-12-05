@@ -40,8 +40,8 @@ const (
 	// followed by the namespace and the name of its ByoHost (see
 	// HostUsername).
 	HostUsernamePrefix = "byoh:host:"
-	// HostCSRNamePrefix is the prefix of the names of the CSRs of the agents
-	// (see HostCSRName).
+	// HostCSRNamePrefix is the prefix of the names of the CSRs with which the
+	// agents register their hosts (see HostCSRGenerateName).
 	HostCSRNamePrefix = "byoh-csr-"
 	// statusSubResource is the subresource of the status of a ByoHost.
 	statusSubResource = "status"
@@ -60,13 +60,15 @@ func HostUsername(namespace, name string) string {
 	return HostUsernamePrefix + namespace + ":" + name
 }
 
-// HostCSRName returns the name of the CSR of the agent of a host:
-// HostCSRNamePrefix, followed by the namespace and the name of the ByoHost of
-// the host, separated by a dot. A namespace has no dots, so the name tells them
-// apart, and the hosts of the same name in different namespaces do not share
-// a CSR.
-func HostCSRName(namespace, name string) string {
-	return HostCSRNamePrefix + namespace + "." + name
+// HostCSRGenerateName returns the generateName of the CSR with which the agent
+// of a host registers it: HostCSRNamePrefix, followed by the namespace and the
+// name of the ByoHost of the host, separated by a dot, and a hyphen. The API
+// server appends random characters to it, after cutting it short when it is
+// long, so that each CSR has its own name that nobody can take in advance.
+// The name only helps people find the CSR of a host: ByoAdmission checks the
+// requester and the subject of a CSR, not its name.
+func HostCSRGenerateName(namespace, name string) string {
+	return HostCSRNamePrefix + namespace + "." + name + "-"
 }
 
 // Handle handles all the requests for ByoHost resource.

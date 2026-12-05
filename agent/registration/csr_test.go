@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -17,10 +18,16 @@ import (
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/agent/registration"
 	infrastructurev1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/test/builder"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	certv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/transport"
 	klog "k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/yaml"
 )
 
 var _ = Describe("CSR Registration", func() {
@@ -72,20 +79,44 @@ users:
   user:
     token: mytoken-a
 `)
-		var testCert = `
------BEGIN CERTIFICATE-----
-MIIBvzCCAWWgAwIBAgIRAMd7Mz3fPrLm1aFUn02lLHowCgYIKoZIzj0EAwIwIzEh
-MB8GA1UEAwwYazNzLWNsaWVudC1jYUAxNjE2NDMxOTU2MB4XDTIxMDQxOTIxNTMz
-MFoXDTIyMDQxOTIxNTMzMFowMjEVMBMGA1UEChMMc3lzdGVtOm5vZGVzMRkwFwYD
-VQQDExBzeXN0ZW06bm9kZTp0ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
-Xd9aZm6nftepZpUwof9RSUZqZDgu7dplIiDt8nnhO5Bquy2jn7/AVx20xb0Xz0d2
-XLn3nn5M+lR2p3NlZmqWHaNrMGkwDgYDVR0PAQH/BAQDAgWgMBMGA1UdJQQMMAoG
-CCsGAQUFBwMBMAwGA1UdEwEB/wQCMAAwHwYDVR0jBBgwFoAU/fZa5enijRDB25DF
-NT1/vPUy/hMwEwYDVR0RBAwwCoIIRE5TOnRlc3QwCgYIKoZIzj0EAwIDSAAwRQIg
-b3JL5+Q3zgwFrciwfdgtrKv8MudlA0nu6EDQO7eaJbwCIQDegFyC4tjGPp/5JKqQ
-kovW9X7Ook/tTW0HyX6D6HRciA==
------END CERTIFICATE-----
-						`
+		// csrOfHost returns the CSR that the agent created for the host.
+		csrOfHost := func() (*certv1.CertificateSigningRequest, error) {
+			csrList, err := k8sClientSet.CertificatesV1().CertificateSigningRequests().List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return nil, err
+			}
+			for i := range csrList.Items {
+				if strings.HasPrefix(csrList.Items[i].Name, infrastructurev1beta1.HostCSRGenerateName(namespace, hostName)) {
+					return &csrList.Items[i], nil
+				}
+			}
+			return nil, os.ErrNotExist
+		}
+		// issueCertificate simulates ByoAdmission and kube-controller-manager:
+		// it approves the CSR of the host, and issues a certificate for it.
+		issueCertificate := func() {
+			defer GinkgoRecover()
+			for {
+				time.Sleep(time.Millisecond * 100)
+				byohCSR, err := csrOfHost()
+				if err != nil {
+					continue
+				}
+				byohCSR.Status.Conditions = append(byohCSR.Status.Conditions, certv1.CertificateSigningRequestCondition{
+					Type:    certv1.CertificateApproved,
+					Reason:  "approved",
+					Message: "approved",
+					Status:  corev1.ConditionTrue,
+				})
+				byohCSR, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().UpdateApproval(ctx, byohCSR.Name, byohCSR, metav1.UpdateOptions{})
+				Expect(err).ShouldNot(HaveOccurred())
+				byohCSR.Status.Certificate, err = builder.IssueCertificate(byohCSR.Spec.Request, time.Now(), time.Now().Add(time.Hour))
+				Expect(err).ShouldNot(HaveOccurred())
+				_, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().UpdateStatus(ctx, byohCSR, metav1.UpdateOptions{})
+				Expect(err).ShouldNot(HaveOccurred())
+				return
+			}
+		}
 		BeforeEach(func() {
 			csrList, err := k8sClientSet.CertificatesV1().CertificateSigningRequests().List(ctx, metav1.ListOptions{})
 			Expect(err).ShouldNot(HaveOccurred())
@@ -93,13 +124,13 @@ kovW9X7Ook/tTW0HyX6D6HRciA==
 				err = k8sClientSet.CertificatesV1().CertificateSigningRequests().Delete(ctx, csr.Name, metav1.DeleteOptions{})
 				Expect(err).ShouldNot(HaveOccurred())
 			}
-			registration.ConfigPath = "config"
 			fileDir, err = os.MkdirTemp("", "bootstrap")
 			Expect(err).ShouldNot(HaveOccurred())
-
+			registration.ConfigPath = filepath.Join(fileDir, "config")
 		})
 
 		AfterEach(func() {
+			registration.ConfigPath = ""
 			err := os.RemoveAll(fileDir)
 			Expect(err).ToNot(HaveOccurred())
 		})
@@ -138,9 +169,10 @@ kovW9X7Ook/tTW0HyX6D6HRciA==
 		It("should create csr if bootstrap kubeconfig is valid", func() {
 			CSRRegistrar, err := registration.NewByohCSR(cfg, logr.Discard(), certExpiryDuration)
 			Expect(err).ShouldNot(HaveOccurred())
-			_, _, err = CSRRegistrar.RequestBYOHClientCert(namespace, hostName)
+			name, _, err := CSRRegistrar.RequestBYOHClientCert(namespace, hostName)
 			Expect(err).NotTo(HaveOccurred())
-			ByohCSR, err := k8sClientSet.CertificatesV1().CertificateSigningRequests().Get(ctx, infrastructurev1beta1.HostCSRName(namespace, hostName), metav1.GetOptions{})
+			Expect(name).To(HavePrefix(infrastructurev1beta1.HostCSRGenerateName(namespace, hostName)))
+			ByohCSR, err := k8sClientSet.CertificatesV1().CertificateSigningRequests().Get(ctx, name, metav1.GetOptions{})
 			Expect(err).ShouldNot(HaveOccurred())
 			// Validate k8s CSR resource
 			Expect(ByohCSR.Spec.SignerName).Should(Equal(certv1.KubeAPIServerClientSignerName))
@@ -153,24 +185,17 @@ kovW9X7Ook/tTW0HyX6D6HRciA==
 			Expect(err).ToNot(HaveOccurred())
 			Expect(csr.Subject.CommonName).To(Equal(infrastructurev1beta1.HostUsername(namespace, hostName)))
 			Expect(csr.Subject.Organization[0]).To(Equal("byoh:hosts"))
-
-			Expect(os.Remove(registration.TmpPrivateKey)).ShouldNot(HaveOccurred())
 		})
-		It("should fail creating CSR if the private key got changed", func() {
-			byohCSR, err := builder.CertificateSigningRequest(
-				infrastructurev1beta1.HostCSRName(namespace, hostName),
-				infrastructurev1beta1.HostUsername(namespace, hostName),
-				"byoh:hosts", 2048).Build()
+		It("should create a CSR of a new name with a new private key for each request", func() {
+			CSRRegistrar, err := registration.NewByohCSR(cfg, logr.Discard(), certExpiryDuration)
+			Expect(err).ShouldNot(HaveOccurred())
+			firstName, _, err := CSRRegistrar.RequestBYOHClientCert(namespace, hostName)
 			Expect(err).NotTo(HaveOccurred())
-			_, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().Create(ctx, byohCSR, metav1.CreateOptions{})
-			Expect(err).ShouldNot(HaveOccurred())
-			CSRRegistrar, err := registration.NewByohCSR(cfg, klog.Background(), certExpiryDuration)
-			Expect(err).ShouldNot(HaveOccurred())
-			_, _, err = CSRRegistrar.RequestBYOHClientCert(namespace, hostName)
-			Expect(err).Should(HaveOccurred())
-			Expect(err.Error()).Should(ContainSubstring("retrieved csr is not compatible"))
-
-			Expect(os.Remove(registration.TmpPrivateKey)).ShouldNot(HaveOccurred())
+			firstKey := CSRRegistrar.PrivateKey
+			secondName, _, err := CSRRegistrar.RequestBYOHClientCert(namespace, hostName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(secondName).NotTo(Equal(firstName))
+			Expect(CSRRegistrar.PrivateKey).NotTo(Equal(firstKey))
 		})
 		It("should timeout if the CSR is not approved", func() {
 			registration.CSRApprovalTimeout = time.Second * 5
@@ -179,72 +204,192 @@ kovW9X7Ook/tTW0HyX6D6HRciA==
 			err = CSRRegistrar.BootstrapKubeconfig(namespace, hostName)
 			Expect(err).Should(HaveOccurred())
 			Expect(err).To(MatchError("timed out waiting for the condition"))
-			Expect(os.Remove(registration.TmpPrivateKey)).ShouldNot(HaveOccurred())
 		})
 		It("should return error if not able to write kubeconfig", func() {
-			// Simulate ByoAdmission Controller
-			go func() {
-				for {
-					time.Sleep(time.Millisecond * 100)
-					byohCSR, err := k8sClientSet.CertificatesV1().CertificateSigningRequests().Get(ctx, infrastructurev1beta1.HostCSRName(namespace, hostName), metav1.GetOptions{})
-					if err != nil {
-						continue
-					}
-					byohCSR.Status.Conditions = append(byohCSR.Status.Conditions, certv1.CertificateSigningRequestCondition{
-						Type:    certv1.CertificateApproved,
-						Reason:  "approved",
-						Message: "approved",
-						Status:  corev1.ConditionTrue,
-					})
-					_, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().UpdateApproval(ctx, infrastructurev1beta1.HostCSRName(namespace, hostName), byohCSR, metav1.UpdateOptions{})
-					Expect(err).ShouldNot(HaveOccurred())
-					byohCSR, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().Get(ctx, infrastructurev1beta1.HostCSRName(namespace, hostName), metav1.GetOptions{})
-					Expect(err).ShouldNot(HaveOccurred())
-					byohCSR.Status.Certificate = []byte(testCert)
-					_, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().UpdateStatus(ctx, byohCSR, metav1.UpdateOptions{})
-					Expect(err).ShouldNot(HaveOccurred())
-					return
-				}
-			}()
+			go issueCertificate()
 			registration.ConfigPath = "/non-existent-mount/config"
 			CSRRegistrar, err := registration.NewByohCSR(cfg, klog.Background(), certExpiryDuration)
 			Expect(err).ShouldNot(HaveOccurred())
 			err = CSRRegistrar.BootstrapKubeconfig(namespace, hostName)
 			Expect(err).Should(HaveOccurred())
-			Expect(err).To(MatchError("mkdir /non-existent-mount: permission denied"))
-			Expect(os.Remove(registration.TmpPrivateKey)).ShouldNot(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("mkdir /non-existent-mount: permission denied"))
 		})
-		It("should create kubeconfig if csr is approved", func() {
-			// Simulate ByoAdmission Controller
-			go func() {
-				for {
-					time.Sleep(time.Millisecond * 100)
-					byohCSR, err := k8sClientSet.CertificatesV1().CertificateSigningRequests().Get(ctx, infrastructurev1beta1.HostCSRName(namespace, hostName), metav1.GetOptions{})
-					if err != nil {
-						continue
-					}
-					byohCSR.Status.Conditions = append(byohCSR.Status.Conditions, certv1.CertificateSigningRequestCondition{
-						Type:    certv1.CertificateApproved,
-						Reason:  "approved",
-						Message: "approved",
-						Status:  corev1.ConditionTrue,
-					})
-					_, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().UpdateApproval(ctx, infrastructurev1beta1.HostCSRName(namespace, hostName), byohCSR, metav1.UpdateOptions{})
-					Expect(err).ShouldNot(HaveOccurred())
-					byohCSR, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().Get(ctx, infrastructurev1beta1.HostCSRName(namespace, hostName), metav1.GetOptions{})
-					Expect(err).ShouldNot(HaveOccurred())
-					byohCSR.Status.Certificate = []byte(testCert)
-					_, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().UpdateStatus(ctx, byohCSR, metav1.UpdateOptions{})
-					Expect(err).ShouldNot(HaveOccurred())
-					return
-				}
-			}()
+		It("should keep the certificate in the store and write the kubeconfig that refers to it if csr is approved", func() {
+			go issueCertificate()
 			CSRRegistrar, err := registration.NewByohCSR(cfg, klog.Background(), certExpiryDuration)
 			Expect(err).ShouldNot(HaveOccurred())
 			err = CSRRegistrar.BootstrapKubeconfig(namespace, hostName)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(registration.ConfigPath).To(BeARegularFile())
-			Expect(os.Remove(registration.ConfigPath)).ShouldNot(HaveOccurred())
+
+			store, err := registration.NewCertificateStore(logr.Discard())
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(store.CurrentPath()).To(Equal(filepath.Join(fileDir, "pki", "byoh-client-current.pem")))
+			current, err := store.Current()
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(current.Leaf.Subject.CommonName).To(Equal(infrastructurev1beta1.HostUsername(namespace, hostName)))
+			info, err := os.Stat(store.CurrentPath())
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(info.Mode().Perm()).To(Equal(os.FileMode(0600)))
+
+			restConfig, err := registration.LoadRESTClientConfig(registration.ConfigPath)
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(restConfig.Host).To(Equal(cfg.Host))
+			Expect(restConfig.CertFile).To(Equal(store.CurrentPath()))
+			Expect(restConfig.KeyFile).To(Equal(store.CurrentPath()))
+			Expect(restConfig.CertData).To(BeEmpty())
+			Expect(registration.UsesCertificateStore(restConfig, store)).To(BeTrue())
+		})
+		It("should use the renewed certificate in the store without a restart", func() {
+			go issueCertificate()
+			CSRRegistrar, err := registration.NewByohCSR(cfg, klog.Background(), certExpiryDuration)
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(CSRRegistrar.BootstrapKubeconfig(namespace, hostName)).To(Succeed())
+			store, err := registration.NewCertificateStore(logr.Discard())
+			Expect(err).ShouldNot(HaveOccurred())
+
+			// The API server of the tests trusts only the certificates of
+			// its users, so put them in the store as the renewal does.
+			users := map[string]*envtest.AuthenticatedUser{}
+			for _, name := range []string{"first-user", "second-user"} {
+				users[name], err = testEnv.AddUser(envtest.User{Name: name}, cfg)
+				Expect(err).ShouldNot(HaveOccurred())
+			}
+			_, err = store.Update(users["first-user"].Config().CertData, users["first-user"].Config().KeyData)
+			Expect(err).ShouldNot(HaveOccurred())
+
+			// client-go reloads the certificate files every 5 minutes, and
+			// then closes the connections that use the old certificate.
+			refreshDuration := transport.CertCallbackRefreshDuration
+			transport.CertCallbackRefreshDuration = 100 * time.Millisecond
+			DeferCleanup(func() { transport.CertCallbackRefreshDuration = refreshDuration })
+
+			restConfig, err := registration.LoadRESTClientConfig(registration.ConfigPath)
+			Expect(err).ShouldNot(HaveOccurred())
+			hostClientSet, err := clientset.NewForConfig(restConfig)
+			Expect(err).ShouldNot(HaveOccurred())
+			username := func() (string, error) {
+				review, reviewErr := hostClientSet.AuthenticationV1().SelfSubjectReviews().Create(ctx, &authenticationv1.SelfSubjectReview{}, metav1.CreateOptions{})
+				if reviewErr != nil {
+					return "", reviewErr
+				}
+				return review.Status.UserInfo.Username, nil
+			}
+			Expect(username()).To(Equal("first-user"))
+
+			_, err = store.Update(users["second-user"].Config().CertData, users["second-user"].Config().KeyData)
+			Expect(err).ShouldNot(HaveOccurred())
+			Eventually(username, 10*time.Second, 100*time.Millisecond).Should(Equal("second-user"))
+		})
+	})
+	Context("When the certificate of the host is due for renewal", func() {
+		BeforeEach(func() {
+			var err error
+			fileDir, err = os.MkdirTemp("", "renewal")
+			Expect(err).ShouldNot(HaveOccurred())
+			registration.ConfigPath = filepath.Join(fileDir, "config")
+		})
+
+		AfterEach(func() {
+			registration.ConfigPath = ""
+			Expect(os.RemoveAll(fileDir)).To(Succeed())
+		})
+
+		// readRBAC reads the RBAC object of the provider in the file.
+		readRBAC := func(obj any, name string) {
+			data, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", name))
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(yaml.Unmarshal(data, obj)).To(Succeed())
+		}
+
+		It("should request a certificate of the host with the certificate of the host, and keep the issued one", func() {
+			// The hosts create CSRs with the RBAC of the provider.
+			clusterRole := &rbacv1.ClusterRole{}
+			readRBAC(clusterRole, "byoh_csr_creator_clusterrole.yaml")
+			_, err := k8sClientSet.RbacV1().ClusterRoles().Create(ctx, clusterRole, metav1.CreateOptions{})
+			Expect(err).ShouldNot(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(k8sClientSet.RbacV1().ClusterRoles().Delete(ctx, clusterRole.Name, metav1.DeleteOptions{})).To(Succeed())
+			})
+			clusterRoleBinding := &rbacv1.ClusterRoleBinding{}
+			readRBAC(clusterRoleBinding, "byoh_csr_creator_clusterrolebinding.yaml")
+			_, err = k8sClientSet.RbacV1().ClusterRoleBindings().Create(ctx, clusterRoleBinding, metav1.CreateOptions{})
+			Expect(err).ShouldNot(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(k8sClientSet.RbacV1().ClusterRoleBindings().Delete(ctx, clusterRoleBinding.Name, metav1.DeleteOptions{})).To(Succeed())
+			})
+
+			hostUser := infrastructurev1beta1.HostUsername(namespace, hostName)
+			host, err := testEnv.AddUser(envtest.User{Name: hostUser, Groups: []string{infrastructurev1beta1.HostsGroup}}, cfg)
+			Expect(err).ShouldNot(HaveOccurred())
+
+			// A certificate of the host that has passed 90% of its validity.
+			// The manager authenticates with the certificate of the host
+			// from the API server of the tests instead, which it trusts.
+			certPEM, keyPEM, err := builder.ClientCertificate(hostUser, []string{infrastructurev1beta1.HostsGroup}, time.Now().Add(-time.Hour), time.Now().Add(time.Minute))
+			Expect(err).ShouldNot(HaveOccurred())
+			store, err := registration.NewCertificateStore(logr.Discard())
+			Expect(err).ShouldNot(HaveOccurred())
+			_, err = store.Update(certPEM, keyPEM)
+			Expect(err).ShouldNot(HaveOccurred())
+
+			managerCtx, cancel := context.WithCancel(ctx)
+			DeferCleanup(cancel)
+			manager, err := registration.NewCertificateManager(managerCtx, host.Config(), store, namespace, hostName, certExpiryDuration)
+			Expect(err).ShouldNot(HaveOccurred())
+			manager.Start()
+
+			var renewal *certv1.CertificateSigningRequest
+			Eventually(func() (*certv1.CertificateSigningRequest, error) {
+				csrList, listErr := k8sClientSet.CertificatesV1().CertificateSigningRequests().List(ctx, metav1.ListOptions{})
+				if listErr != nil {
+					return nil, listErr
+				}
+				for i := range csrList.Items {
+					if csrList.Items[i].Spec.Username == hostUser {
+						renewal = &csrList.Items[i]
+					}
+				}
+				return renewal, nil
+			}, 10*time.Second).ShouldNot(BeNil())
+			DeferCleanup(func() {
+				Expect(k8sClientSet.CertificatesV1().CertificateSigningRequests().Delete(ctx, renewal.Name, metav1.DeleteOptions{})).To(Succeed())
+			})
+			Expect(renewal.Spec.Groups).To(ContainElement(infrastructurev1beta1.HostsGroup))
+			Expect(renewal.Spec.SignerName).To(Equal(certv1.KubeAPIServerClientSignerName))
+			Expect(renewal.Spec.Usages).To(Equal([]certv1.KeyUsage{certv1.UsageClientAuth}))
+			Expect(*renewal.Spec.ExpirationSeconds).To(Equal(int32(certExpiryDuration)))
+			pemData, _ := pem.Decode(renewal.Spec.Request)
+			Expect(pemData).NotTo(BeNil())
+			request, err := x509.ParseCertificateRequest(pemData.Bytes)
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(request.Subject.CommonName).To(Equal(hostUser))
+			Expect(request.Subject.Organization).To(Equal([]string{infrastructurev1beta1.HostsGroup}))
+
+			// Approve the CSR and issue the certificate, as ByoAdmission and
+			// kube-controller-manager do.
+			renewal.Status.Conditions = append(renewal.Status.Conditions, certv1.CertificateSigningRequestCondition{
+				Type:   certv1.CertificateApproved,
+				Reason: "approved",
+				Status: corev1.ConditionTrue,
+			})
+			renewal, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().UpdateApproval(ctx, renewal.Name, renewal, metav1.UpdateOptions{})
+			Expect(err).ShouldNot(HaveOccurred())
+			renewal.Status.Certificate, err = builder.IssueCertificate(renewal.Spec.Request, time.Now(), time.Now().Add(24*time.Hour))
+			Expect(err).ShouldNot(HaveOccurred())
+			_, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().UpdateStatus(ctx, renewal, metav1.UpdateOptions{})
+			Expect(err).ShouldNot(HaveOccurred())
+			issued, _ := pem.Decode(renewal.Status.Certificate)
+			Expect(issued).NotTo(BeNil())
+
+			Eventually(func() ([]byte, error) {
+				current, err := store.Current()
+				if err != nil {
+					return nil, err
+				}
+				return current.Leaf.Raw, nil
+			}, 10*time.Second).Should(Equal(issued.Bytes))
+			Expect(store.CurrentPath()).To(Equal(filepath.Join(fileDir, "pki", "byoh-client-current.pem")))
 		})
 	})
 	Context("When GetBYOHConfigPath is called", func() {

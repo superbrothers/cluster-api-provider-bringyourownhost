@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -510,6 +511,21 @@ var _ = Describe("Agent", func() {
 			output           dockertypes.HijackedResponse
 		)
 
+		// csrOfHost returns the CSR with which the agent registers the host in
+		// the namespace. The API server generates its name.
+		csrOfHost := func(namespace string) (*certv1.CertificateSigningRequest, error) {
+			csrList, err := clientSet.CertificatesV1().CertificateSigningRequests().List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return nil, err
+			}
+			for i := range csrList.Items {
+				if strings.HasPrefix(csrList.Items[i].Name, infrastructurev1beta1.HostCSRGenerateName(namespace, hostName)) {
+					return &csrList.Items[i], nil
+				}
+			}
+			return nil, fmt.Errorf("no CSR of the host %s in %s", hostName, namespace)
+		}
+
 		BeforeEach(func() {
 			ns = builder.Namespace("testns").Build()
 			ctx = context.TODO()
@@ -639,61 +655,13 @@ var _ = Describe("Agent", func() {
 					e2e.Showf("error closing file %s: %v", agentLogFile, deferredErr)
 				}
 			}()
-			byohCSRLookupKey := types.NamespacedName{Name: infrastructurev1beta1.HostCSRName(ns.Name, hostName)}
-			byohCSR := &certv1.CertificateSigningRequest{}
-
-			Eventually(func() string {
-				err := k8sClient.Get(context.TODO(), byohCSRLookupKey, byohCSR)
+			Eventually(func() (string, error) {
+				byohCSR, err := csrOfHost(ns.Name)
 				if err != nil {
-					return err.Error()
+					return "", err
 				}
-				return byohCSR.Name
-			}, 10, 1).Should(Equal(infrastructurev1beta1.HostCSRName(ns.Name, hostName)))
-		})
-		It("should persist private key", func() {
-			// start agent
-			output, _, err := runner.ExecByoDockerHost(byoHostContainer)
-			Expect(err).NotTo(HaveOccurred())
-			defer output.Close()
-			fAgent := e2e.WriteDockerLog(output, agentLogFile)
-			defer func() {
-				deferredErr := fAgent.Close()
-				if deferredErr != nil {
-					e2e.Showf("error closing file %s: %v", agentLogFile, deferredErr)
-				}
-			}()
-			// exec in container to check the file
-			cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
-			Expect(err).ShouldNot(HaveOccurred())
-			time.Sleep(4 * time.Second)
-			response, err := cli.ContainerExecCreate(ctx, byoHostContainer.ID, container.ExecOptions{
-				AttachStdin:  false,
-				AttachStdout: true,
-				AttachStderr: true,
-				Cmd:          []string{"cat", registration.TmpPrivateKey},
-			})
-			Expect(err).ShouldNot(HaveOccurred())
-			result, err := cli.ContainerExecAttach(ctx, response.ID, container.ExecStartOptions{})
-			Expect(err).ShouldNot(HaveOccurred())
-			defer result.Close()
-			fExec := e2e.WriteDockerLog(result, execLogFile)
-			defer func() {
-				deferredErr := fExec.Close()
-				if deferredErr != nil {
-					e2e.Showf("error closing file %s: %v", execLogFile, deferredErr)
-				}
-			}()
-			Eventually(func() (done bool) {
-				_, err := os.Stat(execLogFile)
-				if err == nil {
-					data, err := os.ReadFile(execLogFile)
-					if err == nil && strings.Contains(string(data), "PRIVATE KEY") {
-						return true
-					}
-				}
-				return false
-			}).Should(BeTrue())
-			Expect(os.Remove(execLogFile)).ShouldNot(HaveOccurred())
+				return byohCSR.Name, nil
+			}, 10, 1).Should(HavePrefix(infrastructurev1beta1.HostCSRGenerateName(ns.Name, hostName)))
 		})
 		It("should wait for the certificate to be issued", func() {
 			// start agent
@@ -732,8 +700,10 @@ var _ = Describe("Agent", func() {
 			}()
 
 			// Approve CSR
+			var byohCSR *certv1.CertificateSigningRequest
 			Eventually(func() (done bool) {
-				byohCSR, kerr := clientSet.CertificatesV1().CertificateSigningRequests().Get(ctx, infrastructurev1beta1.HostCSRName(ns.Name, hostName), metav1.GetOptions{})
+				var kerr error
+				byohCSR, kerr = csrOfHost(ns.Name)
 				if kerr != nil {
 					return false
 				}
@@ -743,27 +713,12 @@ var _ = Describe("Agent", func() {
 					Message: "approved",
 					Status:  corev1.ConditionTrue,
 				})
-				_, err = clientSet.CertificatesV1().CertificateSigningRequests().UpdateApproval(ctx, infrastructurev1beta1.HostCSRName(ns.Name, hostName), byohCSR, metav1.UpdateOptions{})
+				byohCSR, err = clientSet.CertificatesV1().CertificateSigningRequests().UpdateApproval(ctx, byohCSR.Name, byohCSR, metav1.UpdateOptions{})
 				return err == nil
 			}, time.Second*4).Should(BeTrue())
 			// Issue Certificate
-			byohCSR, err := clientSet.CertificatesV1().CertificateSigningRequests().Get(ctx, infrastructurev1beta1.HostCSRName(ns.Name, hostName), metav1.GetOptions{})
+			byohCSR.Status.Certificate, err = builder.IssueCertificate(byohCSR.Spec.Request, time.Now(), time.Now().Add(time.Hour))
 			Expect(err).ShouldNot(HaveOccurred())
-			var FakeCert = `
------BEGIN CERTIFICATE-----
-MIIBvzCCAWWgAwIBAgIRAMd7Mz3fPrLm1aFUn02lLHowCgYIKoZIzj0EAwIwIzEh
-MB8GA1UEAwwYazNzLWNsaWVudC1jYUAxNjE2NDMxOTU2MB4XDTIxMDQxOTIxNTMz
-MFoXDTIyMDQxOTIxNTMzMFowMjEVMBMGA1UEChMMc3lzdGVtOm5vZGVzMRkwFwYD
-VQQDExBzeXN0ZW06bm9kZTp0ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
-Xd9aZm6nftepZpUwof9RSUZqZDgu7dplIiDt8nnhO5Bquy2jn7/AVx20xb0Xz0d2
-XLn3nn5M+lR2p3NlZmqWHaNrMGkwDgYDVR0PAQH/BAQDAgWgMBMGA1UdJQQMMAoG
-CCsGAQUFBwMBMAwGA1UdEwEB/wQCMAAwHwYDVR0jBBgwFoAU/fZa5enijRDB25DF
-NT1/vPUy/hMwEwYDVR0RBAwwCoIIRE5TOnRlc3QwCgYIKoZIzj0EAwIDSAAwRQIg
-b3JL5+Q3zgwFrciwfdgtrKv8MudlA0nu6EDQO7eaJbwCIQDegFyC4tjGPp/5JKqQ
-kovW9X7Ook/tTW0HyX6D6HRciA==
------END CERTIFICATE-----
-`
-			byohCSR.Status.Certificate = []byte(FakeCert)
 			_, err = clientSet.CertificatesV1().CertificateSigningRequests().UpdateStatus(ctx, byohCSR, metav1.UpdateOptions{})
 			Expect(err).ShouldNot(HaveOccurred())
 
@@ -791,7 +746,7 @@ kovW9X7Ook/tTW0HyX6D6HRciA==
 				_, err := os.Stat(execLogFile)
 				if err == nil {
 					data, err := os.ReadFile(execLogFile)
-					if err == nil && strings.Contains(string(data), "name: default-cluster") && strings.Contains(string(data), "client-certificate-data:") {
+					if err == nil && strings.Contains(string(data), "name: default-cluster") && strings.Contains(string(data), "client-certificate: /root/.byoh/pki/byoh-client-current.pem") {
 						return true
 					}
 				}
@@ -853,80 +808,90 @@ users:
 			Expect(err.Error()).Should(ContainSubstring("kubeconfig generation failed: hostname is not valid"))
 		})
 	})
-	Context("When the certRotation func is called", func() {
+	Context("When startCertificateRenewal is called", func() {
 		var (
-			kubeConfig *os.File
-			err        error
+			configDir          string
+			origConfigPath     string
+			origExpiryDuration int64
 		)
+
 		BeforeEach(func() {
-			kubeConfig, err = os.CreateTemp("", "bootstrap-kubeconfig")
+			var err error
+			configDir, err = os.MkdirTemp("", "agent-renewal")
 			Expect(err).NotTo(HaveOccurred())
-			bootstrapKubeConfig = kubeConfig.Name()
+			origConfigPath = registration.ConfigPath
+			registration.ConfigPath = filepath.Join(configDir, "config")
+			origExpiryDuration = certExpiryDuration
+			certExpiryDuration = registration.ExpirationSeconds
 		})
+
 		AfterEach(func() {
-			Expect(os.Remove(bootstrapKubeConfig)).ShouldNot(HaveOccurred())
+			registration.ConfigPath = origConfigPath
+			certExpiryDuration = origExpiryDuration
+			Expect(os.RemoveAll(configDir)).To(Succeed())
 		})
-		It("should return if certificate data is not valid", func() {
-			testKubeconfigInvalid := []byte(`
-apiVersion: v1
-clusters:
-- cluster:
-    certificate-authority-data: ZHVtbXkgY2VydGlmaWNhdGU=
-    server: https://cluster-a.com
-  name: default-cluster
-contexts:
-- context:
-    cluster: default-cluster
-    namespace: default
-    user: default-auth
-  name: default-context
-current-context: default-context
-kind: Config
-preferences: {}
-users:
-- name: default-auth
-  user:
-    client-certificate-data: aW5WYWxpZERhdGE=
-    client-key-data: aW5WYWxpZERhdGE=
-`)
-			_, err = kubeConfig.Write(testKubeconfigInvalid)
+
+		It("should do nothing when the kubeconfig does not use the certificate store", func() {
+			config := &restclient.Config{
+				Host: "https://cluster-a.example",
+				TLSClientConfig: restclient.TLSClientConfig{
+					CertData: []byte("inline-cert"),
+					KeyData:  []byte("inline-key"),
+				},
+			}
+			err := startCertificateRenewal(context.Background(), klog.Background(), config, "default", "my-host")
 			Expect(err).NotTo(HaveOccurred())
-			var config *restclient.Config
-			config, err = registration.LoadRESTClientConfig(bootstrapKubeConfig)
-			Expect(err).NotTo(HaveOccurred())
-			err = certRotation(klog.Background(), "default", "test-host", config)
-			Expect(err).ShouldNot(HaveOccurred())
 		})
-		It("should return if certificate needs rotation", func() {
-			testKubeconfig := []byte(`
-apiVersion: v1
-clusters:
-- cluster:
-    certificate-authority-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUMvakNDQWVhZ0F3SUJBZ0lCQURBTkJna3Foa2lHOXcwQkFRc0ZBREFWTVJNd0VRWURWUVFERXdwcmRXSmwKY201bGRHVnpNQjRYRFRJeU1UQXpNVEF5TkRjd05Gb1hEVE15TVRBeU9EQXlORGN3TkZvd0ZURVRNQkVHQTFVRQpBeE1LYTNWaVpYSnVaWFJsY3pDQ0FTSXdEUVlKS29aSWh2Y05BUUVCQlFBRGdnRVBBRENDQVFvQ2dnRUJBSjZvCnpZSnhVUnhnK2VHMkM4TzJOQXZ2OU9KZXIzL0lZTVBqcXh3cTNKMHZEbm02L3lHK0RQNzFxNWo5MzdlWmdMSncKZkI1YVJMMzFjdUw3N2RFUjZXc3UwVGRCRGN3MGJ6TWFEQ1lRT016TGdESnlrYmhlUmNtRkNDb1Z1MHVqaXlSbApyL3U2YllEZVcveWxmeTgxS1RJaWRJU0U1RUhoYjBlYWZyT0htbTY1aEVYSU5CbkF0WmJiUjZXaVk0NGt5SG1KCnh4bXBORGdHRHh4cVJQZ2ZCbDhrS2NkSDYvZSt1b3dPVlJtalY3a3ZsNzdtUi9uOEEvTUM5Ujc3enh0TmVCcXcKYzlmK3hmODRrMXlVT0xSZHM4M1JrNUFHZjB3Q2VjSmxMUmwwakNyNkJvSStZRm8xUWtMSzluQVJKZGtFS0xvbApaVFNkbHRodnBWd0MvTHdHeklzQ0F3RUFBYU5aTUZjd0RnWURWUjBQQVFIL0JBUURBZ0trTUE4R0ExVWRFd0VCCi93UUZNQU1CQWY4d0hRWURWUjBPQkJZRUZDUmh3bm1rcW9ncUZwS09ObmNUaFgvV2VvQTlNQlVHQTFVZEVRUU8KTUF5Q0NtdDFZbVZ5Ym1WMFpYTXdEUVlKS29aSWh2Y05BUUVMQlFBRGdnRUJBSnFWOHYxdC9kR0NrV0tXRzhxKwpWUTdqTHNZWkc5dUwyN2x6MVovYXFidUcxMURoemZCUHBxVDVSMHNkNXYwVFJUQ1lpK1JTVCs2UnB6Kzd1bytZCndWWUpBREwrcEE0UExTTGRGb1RUcHBFL1ZXcE5rbE0rZnhKa1U5cU5YUkRpN28xTzR4YWJOQUxRZWRwb3RWaVUKSFAxV3IxT3VNbDI0SW5vNkJYWU5CQ0JjT21mOWV3ZjV4Z2R5T2Z5eEh6WXI0dWJUb1dqT0hlaE1xUnQ1SUVqdApJRGQ2R0V0cG43VWVwdnFZNE50aU91UzFReUZodW13UGc2VmhtTjZZMFRrcjJrY2RYU3RtWVBxYzNGcU12RkRYClhDOTMzMkZrTjNxRWlNUFJvbUw0cDQvbHN2aUpLY0VpUG5iTTBCZzRWV1R0bjFqNWtwTVFNbC9TMU8rRkR6U20KWVlVPQotLS0tLUVORCBDRVJUSUZJQ0FURS0tLS0tCg==
-    server: https://cluster-a.com
-  name: default-cluster
-contexts:
-- context:
-    cluster: default-cluster
-    namespace: default
-    user: default-auth
-  name: default-context
-current-context: default-context
-kind: Config
-preferences: {}
-users:
-- name: default-auth
-  user:
-    client-certificate-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUNTVENDQVRHZ0F3SUJBZ0lRU0FZM0xBbCs1WTRpY1M5Qy9GTXFRVEFOQmdrcWhraUc5dzBCQVFzRkFEQVYKTVJNd0VRWURWUVFERXdwcmRXSmxjbTVsZEdWek1CNFhEVEl5TVRBek1UQXpNREEwTkZvWERUSXlNVEF6TVRBegpNVFUwTkZvd0x6RVRNQkVHQTFVRUNoTUtZbmx2YURwb2IzTjBjekVZTUJZR0ExVUVBeE1QWW5sdmFEcG9iM04wCk9taHZjM1F3TUZrd0V3WUhLb1pJemowQ0FRWUlLb1pJemowREFRY0RRZ0FFdUl1QlRrSmJMdW5YV21FZ052WTAKbUUyUjFTRzBnNkhvZjVtR2c1OWVNTUQxQUM5a0oyZXZOTmFKZnVUNk92NFhQQ09Hdm91SWVPRE1KcVh4R2s0TQpVYU5HTUVRd0V3WURWUjBsQkF3d0NnWUlLd1lCQlFVSEF3SXdEQVlEVlIwVEFRSC9CQUl3QURBZkJnTlZIU01FCkdEQVdnQlFrWWNKNXBLcUlLaGFTampaM0U0Vi8xbnFBUFRBTkJna3Foa2lHOXcwQkFRc0ZBQU9DQVFFQVFEMk4KZ3c1dklBV012K3VERWxraGp1TzY5WjFadksvUG5TWmdNazhUTGQxYkl6N24yNS9zbzN1WFZBR0t0YnFQRW5pSwp2YUVpeWNTRVhDQWVqbnRSUUQ2WnVPOTFwNlhWWEJzcnppU0NhY0IwM3AvTVdobmVLNCtEWnpBVW1QeS9pMEM4ClZ2R0xiL2dIQU9zNTFldVQ1WU9zNWhVUVJyVlgrOGFHVVhBZHJPZG1YdkJZRnJEYkFuOHJoTkhIMldGNmxENXAKM2drZEhLKzdIT3BnUVlWQ21wMWszSldvRzZwT2JocUEzdmQ3NDVNWEhHR3MxbnR3clFTU2wyOFBmblRjbHJoUQpYZXFXZ0d4RkluczRzN05QcW5qYm41RlZPYWgxRFFWbGdQSFduaFVQeWp2MFBLYjUzQXZaY3A4d0cwRzNPTm5OClRuYWdDRDk5T2NsRmpFM1VmUT09Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K
-    client-key-data: aW5WYWxpZERhdGE=
-`)
-			_, err = kubeConfig.Write(testKubeconfig)
+
+		It("should return an error when the certificate in the store is for another identity", func() {
+			store, err := registration.NewCertificateStore(klog.Background())
 			Expect(err).NotTo(HaveOccurred())
-			var config *restclient.Config
-			config, err = registration.LoadRESTClientConfig(bootstrapKubeConfig)
+			certPEM, keyPEM, err := builder.ClientCertificate(
+				infrastructurev1beta1.HostUsername("other-ns", "my-host"),
+				[]string{infrastructurev1beta1.HostsGroup},
+				time.Now().Add(-time.Hour),
+				time.Now().Add(24*time.Hour),
+			)
 			Expect(err).NotTo(HaveOccurred())
-			err = certRotation(klog.Background(), "default", "test-host", config)
-			Expect(err).ShouldNot(HaveOccurred())
+			_, err = store.Update(certPEM, keyPEM)
+			Expect(err).NotTo(HaveOccurred())
+
+			config := &restclient.Config{
+				Host: "https://cluster-a.example",
+				TLSClientConfig: restclient.TLSClientConfig{
+					CertFile: store.CurrentPath(),
+					KeyFile:  store.CurrentPath(),
+				},
+			}
+			err = startCertificateRenewal(context.Background(), klog.Background(), config, "default", "my-host")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(`the certificate of the host is for "byoh:host:other-ns:my-host", not for "byoh:host:default:my-host"`))
+		})
+
+		It("should start renewal when the certificate in the store matches the namespace and hostname", func() {
+			store, err := registration.NewCertificateStore(klog.Background())
+			Expect(err).NotTo(HaveOccurred())
+			certPEM, keyPEM, err := builder.ClientCertificate(
+				infrastructurev1beta1.HostUsername("default", "my-host"),
+				[]string{infrastructurev1beta1.HostsGroup},
+				time.Now().Add(-time.Hour),
+				time.Now().Add(24*time.Hour),
+			)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = store.Update(certPEM, keyPEM)
+			Expect(err).NotTo(HaveOccurred())
+
+			config := &restclient.Config{
+				Host: "https://cluster-a.example",
+				TLSClientConfig: restclient.TLSClientConfig{
+					CertFile: store.CurrentPath(),
+					KeyFile:  store.CurrentPath(),
+				},
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			DeferCleanup(cancel)
+			err = startCertificateRenewal(ctx, klog.Background(), config, "default", "my-host")
+			Expect(err).NotTo(HaveOccurred())
 		})
 	})
 })

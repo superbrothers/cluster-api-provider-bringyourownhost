@@ -5,14 +5,11 @@ package main
 
 import (
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/go-logr/logr"
 	pflag "github.com/spf13/pflag"
@@ -165,24 +162,17 @@ func main() {
 	}
 	// Handle restart flow or if the ~/.byoh/config already exists
 	config := getConfig(logger)
+	ctx := ctrl.SetupSignalHandler()
+	if renewalErr := startCertificateRenewal(ctx, logger, config, namespace, hostName); renewalErr != nil {
+		logger.Error(renewalErr, "certificate renewal failed to start")
+		os.Exit(1)
+	}
 	k8sClient := getClient(logger, config)
 	registration.LocalHostRegistrar = &registration.HostRegistrar{K8sClient: k8sClient}
 	err = registration.LocalHostRegistrar.Register(hostName, namespace, labels)
 	if err != nil {
 		logger.Error(err, "error registering host %s registration in namespace %s", hostName, namespace)
 		return
-	}
-
-	// Start certificate rotation goroutine.
-	// This is behind a feature flag for now. Set 'CERTIFICATE_ROTATION=true' to enable it.
-	if os.Getenv("CERTIFICATE_ROTATION") == "true" {
-		go func() {
-			err = certificateRotation(logger, namespace, hostName, config)
-			if err != nil {
-				logger.Error(err, "certificate rotation failed")
-				return
-			}
-		}()
 	}
 
 	mgr, err := ctrl.NewManager(config, ctrl.Options{
@@ -224,7 +214,7 @@ func main() {
 		logger.Error(err, "unable to create controller")
 		return
 	}
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(ctx); err != nil {
 		logger.Error(err, "problem running manager")
 		return
 	}
@@ -249,42 +239,37 @@ func handleBootstrapFlow(logger logr.Logger, namespace, hostName string) error {
 	return nil
 }
 
-func certificateRotation(logger logr.Logger, namespace, hostName string, config *rest.Config) error {
-	var pollDuration = 5 * time.Second
-	for {
-		if err := certRotation(logger, namespace, hostName, config); err != nil {
-			return err
-		}
-		// Poll after every few seconds
-		time.Sleep(pollDuration)
+// startCertificateRenewal starts renewing the certificate of the host of the
+// namespace and the host name with the certificate itself, when the client
+// config authenticates with the certificate that the agent keeps in its store.
+// The client config reloads the certificate from the file, so the agent keeps
+// running with the renewed certificate.
+func startCertificateRenewal(ctx context.Context, logger logr.Logger, config *rest.Config, namespace, hostName string) error {
+	store, err := registration.NewCertificateStore(logger)
+	if err != nil {
+		return fmt.Errorf("failed to open the certificate store: %w", err)
 	}
-}
-
-func certRotation(logger logr.Logger, namespace, hostName string, config *rest.Config) error {
-	block, _ := pem.Decode(config.CertData)
-	if block == nil || block.Type != "CERTIFICATE" {
-		logger.Info("failed to decode PEM block containing certificate")
+	if !registration.UsesCertificateStore(config, store) {
+		logger.Info("The kubeconfig does not use the certificate of the host that the agent keeps, so the agent does not renew it",
+			"kubeconfig", registration.GetBYOHConfigPath(), "certificate", store.CurrentPath())
 		return nil
 	}
-
-	cert, err := x509.ParseCertificate(block.Bytes)
+	current, err := store.Current()
 	if err != nil {
-		logger.Error(err, "Certificate parse failed")
-		return err
+		return fmt.Errorf("failed to load the certificate of the host: %w", err)
 	}
-
-	totalTimeCert := cert.NotAfter.Sub(cert.NotBefore)
-
-	// if less than 20% time left, renew the certs.
-	// https://github.com/kubernetes-sigs/cluster-api/blob/main/docs/proposals/20210222-kubelet-authentication.md#kubelet-authenticator-flow
-	if time.Now().After(cert.NotAfter.Add(totalTimeCert / -5)) {
-		logger.Info("certificate expiration time left is less than 20%, renewing")
-		if err = handleBootstrapFlow(logger, namespace, hostName); err != nil {
-			logger.Error(err, "bootstrap flow failed")
-		}
-	} else {
-		logger.Info("certificate are valid", "will be renewed after", cert.NotAfter.Add(totalTimeCert/-5))
+	// The identity cannot change with a renewal: ByoAdmission approves only the
+	// CSR of a host for itself. Without this check, the agent would request a
+	// certificate of the new identity again and again.
+	if commonName, want := current.Leaf.Subject.CommonName, infrastructurev1beta1.HostUsername(namespace, hostName); commonName != want {
+		return fmt.Errorf("the certificate of the host is for %q, not for %q of --namespace and the hostname; register the host again to change them", commonName, want)
 	}
+	manager, err := registration.NewCertificateManager(ctx, config, store, namespace, hostName, certExpiryDuration)
+	if err != nil {
+		return fmt.Errorf("failed to create the certificate manager: %w", err)
+	}
+	manager.Start()
+	logger.Info("Started the renewal of the certificate of the host", "certificate", store.CurrentPath(), "notAfter", current.Leaf.NotAfter)
 	return nil
 }
 
