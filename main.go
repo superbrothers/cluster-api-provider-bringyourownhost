@@ -21,7 +21,9 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientset "k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
@@ -93,6 +95,15 @@ func managerClientOptions() client.Options {
 	}
 }
 
+// managerControllerOptions returns config.Controller options for the controller
+// manager. RecoverPanic is enabled so an unexpected panic in one reconcile does
+// not crash the manager and stop reconciliation for other tenants.
+func managerControllerOptions() config.Controller {
+	return config.Controller{
+		RecoverPanic: ptr.To(true),
+	}
+}
+
 // TODO:
 // main() will have lots of 'if', '&&' and '||' which will
 // increase its cyclometric complexity. Ignoring it for now.
@@ -118,9 +129,10 @@ func main() {
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:  scheme,
-		Metrics: *metricsOptions,
-		Client:  managerClientOptions(),
+		Scheme:     scheme,
+		Metrics:    *metricsOptions,
+		Client:     managerClientOptions(),
+		Controller: managerControllerOptions(),
 		WebhookServer: webhook.NewServer(webhook.Options{
 			Port:    9443,
 			TLSOpts: tlsOptions,

@@ -648,27 +648,38 @@ func (r *ByoMachineReconciler) reconcileHostSecretRBAC(ctx context.Context, mach
 	return nil
 }
 
-// deleteHostSecretRBAC removes the RoleBinding and Role created for the
-// ByoMachine so that the host can no longer read the Secrets once detached.
+// deleteHostSecretRBAC explicitly deletes the RoleBinding and Role created for
+// the ByoMachine before detaching the ByoHost and removing the finalizer,
+// rather than relying on ownerReference garbage collection, so that the host's
+// Secret read access is revoked synchronously before the host returns to the
+// free pool. It only deletes objects controlled by the ByoMachine so it does
+// not remove unrelated RBAC resources that happen to share the same name.
 func (r *ByoMachineReconciler) deleteHostSecretRBAC(ctx context.Context, byoMachine *infrav1.ByoMachine) error {
-	rbacName := hostSecretReaderRBACName(byoMachine.Name)
-	roleBinding := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      rbacName,
-			Namespace: byoMachine.Namespace,
-		},
+	key := client.ObjectKey{
+		Namespace: byoMachine.Namespace,
+		Name:      hostSecretReaderRBACName(byoMachine.Name),
 	}
-	if err := r.Client.Delete(ctx, roleBinding); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to delete RoleBinding %s/%s: %w", roleBinding.Namespace, roleBinding.Name, err)
+	if err := r.deleteIfControlledBy(ctx, key, &rbacv1.RoleBinding{}, byoMachine, "RoleBinding"); err != nil {
+		return err
 	}
-	role := &rbacv1.Role{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      rbacName,
-			Namespace: byoMachine.Namespace,
-		},
+	return r.deleteIfControlledBy(ctx, key, &rbacv1.Role{}, byoMachine, "Role")
+}
+
+func (r *ByoMachineReconciler) deleteIfControlledBy(ctx context.Context, key client.ObjectKey, obj client.Object, owner metav1.Object, kind string) error {
+	logger := log.FromContext(ctx)
+	if err := r.Client.Get(ctx, key, obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to get %s %s/%s: %w", kind, key.Namespace, key.Name, err)
 	}
-	if err := r.Client.Delete(ctx, role); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to delete Role %s/%s: %w", role.Namespace, role.Name, err)
+	if !metav1.IsControlledBy(obj, owner) {
+		logger.Info("Skipping deletion of object not controlled by ByoMachine", "kind", kind, "object", key)
+		return nil
+	}
+	uid := obj.GetUID()
+	if err := r.Client.Delete(ctx, obj, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete %s %s/%s: %w", kind, key.Namespace, key.Name, err)
 	}
 	return nil
 }
