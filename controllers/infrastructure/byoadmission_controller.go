@@ -16,6 +16,7 @@ import (
 	infrav1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
 	certv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -76,6 +77,7 @@ type ByoAdmissionReconciler struct {
 //+kubebuilder:rbac:groups=certificates.k8s.io,resources=signers,resourceNames=kubernetes.io/kube-apiserver-client,verbs=approve
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;update;delete
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=byohosts,verbs=get;list;watch
+//+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch
 
 // Reconcile approves the CSRs of the agents, and denies the other CSRs that
 // bootstrap tokens of BYOH or hosts request.
@@ -119,7 +121,7 @@ func (r *ByoAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		Status: corev1.ConditionTrue,
 		Reason: hostCSRApprovedReason,
 	}
-	invalid, err := r.checkHostCSR(ctx, csr)
+	namespace, hostName, invalid, err := r.checkHostCSR(ctx, csr)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -129,6 +131,14 @@ func (r *ByoAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			Status:  corev1.ConditionTrue,
 			Reason:  hostCSRInvalidReason,
 			Message: invalid.Error(),
+		}
+	} else {
+		// Ensure the host's namespace-scoped RoleBinding before approving the
+		// CSR so that the agent has permissions as soon as its certificate is
+		// issued.
+		err = r.reconcileHostEditorRoleBinding(ctx, namespace, hostName)
+		if err != nil {
+			return reconcile.Result{}, err
 		}
 	}
 	csr.Status.Conditions = append(csr.Status.Conditions, condition)
@@ -144,19 +154,73 @@ func (r *ByoAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	return ctrl.Result{}, nil
 }
 
-// checkHostCSR returns why the CSR is not one that an agent creates to
-// register its host or renew its certificate, or an error to try again. When
-// the CSR is requested with a bootstrap token of BYOH, it checks that the
-// token is bound to the host and marks it used for the CSR.
-func (r *ByoAdmissionReconciler) checkHostCSR(ctx context.Context, csr *certv1.CertificateSigningRequest) (invalid, err error) {
-	namespace, hostName, invalid := validateHostCSR(csr)
+// checkHostCSR returns the namespace and host name of the CSR along with why
+// the CSR is not one that an agent creates to register its host or renew its
+// certificate, or an error to try again. When the CSR is requested with a
+// bootstrap token of BYOH, it checks that the token is bound to the host and
+// marks it used for the CSR.
+func (r *ByoAdmissionReconciler) checkHostCSR(ctx context.Context, csr *certv1.CertificateSigningRequest) (namespace, hostName string, invalid, err error) {
+	namespace, hostName, invalid = validateHostCSR(csr)
 	if invalid != nil {
-		return invalid, nil
+		return "", "", invalid, nil
 	}
 	if !isBootstrapTokenOfBYOH(csr.Spec.Username, csr.Spec.Groups) {
-		return nil, nil
+		return namespace, hostName, nil, nil
 	}
-	return r.useBootstrapToken(ctx, csr, namespace, hostName)
+	invalid, err = r.useBootstrapToken(ctx, csr, namespace, hostName)
+	return namespace, hostName, invalid, err
+}
+
+// reconcileHostEditorRoleBinding ensures a RoleBinding in the host's namespace
+// binding the byohost-editor ClusterRole to the host's user identity. It leaves
+// an existing RoleBinding intact when it already matches, updates its subjects
+// when needed, and refuses to overwrite a RoleBinding owned by another
+// controller or referencing a different role.
+func (r *ByoAdmissionReconciler) reconcileHostEditorRoleBinding(ctx context.Context, namespace, hostName string) error {
+	name := byoHostEditorRoleBindingName(hostName)
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+	desiredRoleRef := byoHostEditorRoleRef()
+	desiredSubjects := byoHostEditorSubjects(namespace, hostName)
+
+	existing := &rbacv1.RoleBinding{}
+	err := r.Client.Get(ctx, key, existing)
+	if apierrors.IsNotFound(err) {
+		roleBinding := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: namespace,
+			},
+			RoleRef:  desiredRoleRef,
+			Subjects: desiredSubjects,
+		}
+		if err = r.Client.Create(ctx, roleBinding); err != nil {
+			return fmt.Errorf("failed to create RoleBinding %s: %w", key, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get RoleBinding %s: %w", key, err)
+	}
+
+	if !existing.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("RoleBinding %s is being deleted", key)
+	}
+	if owner := metav1.GetControllerOf(existing); owner != nil && !isControlledByByoHost(existing, hostName) {
+		return fmt.Errorf("RoleBinding %s is controlled by %s/%s, not ByoHost/%s", key, owner.Kind, owner.Name, hostName)
+	}
+	if existing.RoleRef != desiredRoleRef {
+		return fmt.Errorf("RoleBinding %s has unexpected roleRef %s/%s, expected %s/%s",
+			key, existing.RoleRef.Kind, existing.RoleRef.Name, desiredRoleRef.Kind, desiredRoleRef.Name)
+	}
+	if slices.Equal(existing.Subjects, desiredSubjects) {
+		return nil
+	}
+
+	existing.Subjects = desiredSubjects
+	if err := r.Client.Update(ctx, existing); err != nil {
+		return fmt.Errorf("failed to update RoleBinding %s: %w", key, err)
+	}
+	return nil
 }
 
 // validateHostCSR returns the namespace and the host name in the common name

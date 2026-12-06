@@ -10,7 +10,6 @@ resources:
 - leader_election_role.yaml
 - leader_election_role_binding.yaml
 - byohost_editor_role.yaml
-- byohost_editor_clusterrolebinding.yaml
 - byoh_csr_creator_clusterrole.yaml
 - byoh_csr_creator_clusterrolebinding.yaml
 # Bind this ClusterRole to the clients that read the /metrics endpoint,

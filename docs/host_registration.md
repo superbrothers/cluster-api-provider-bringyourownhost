@@ -109,6 +109,8 @@ The signer `kubernetes.io/kube-apiserver-client` issues a client certificate of 
 
 ByoAdmission denies the other CSRs of these requesters with the reason `ByohCSRInvalid` and a message that tells what failed. It leaves alone the CSRs of the other requesters and of the other signers, and the CSRs that are already approved or denied.
 
+Before approving a valid CSR, ByoAdmission creates the RoleBinding `byohost-editor-<hostname>` in `<namespace>` binding `ClusterRole/byoh-byohost-editor-role` to the user `byoh:host:<namespace>:<hostname>`. Once the agent creates the ByoHost, `ByoHostReconciler` sets the ByoHost as the controller owner of that RoleBinding so that Kubernetes garbage collection deletes it when the ByoHost is deleted.
+
 Once the certificate is issued and the ByoHost of the host exists, ByoAdmission deletes the bootstrap token, so that it cannot be used any more. When a host registers for the first time, its agent creates the ByoHost with the certificate, and the token is deleted then. When a host registers again, the ByoHost exists already, and the token is deleted as soon as the certificate is issued; the agent gets the certificate from the watch that it has opened before. A token that ByoAdmission does not delete, for example because the ByoHost is never created, expires 30 minutes after it is created.
 
 kube-controller-manager signs an approved CSR. The certificate is valid for `expirationSeconds`, up to the `--cluster-signing-duration` of kube-controller-manager (one year by default).
@@ -135,6 +137,9 @@ kubectl get csr <name> -o jsonpath='{.spec.request}' | base64 -d | openssl req -
 # For a registration with a bootstrap token: the token ID is the part of the username after system:bootstrap:.
 # Its annotations must have the namespace and the hostname of the common name.
 kubectl -n kube-system get secret bootstrap-token-<token ID> -o jsonpath='{.metadata.annotations}{"\n"}'
+kubectl -n <namespace> create rolebinding byohost-editor-<hostname> \
+  --clusterrole=byoh-byohost-editor-role \
+  --user=byoh:host:<namespace>:<hostname>
 kubectl certificate approve <name>
 ```
 
@@ -176,7 +181,7 @@ The provider installs the following RBAC (`config/rbac`; the names get the prefi
 | Identity | User and groups | Permissions |
 |---|---|---|
 | Bootstrap token of a BootstrapKubeconfig | `system:bootstrap:<token ID>` in `system:bootstrappers` and `system:bootstrappers:byoh` | CertificateSigningRequests: create, get, list and watch (`byoh-csr-creator-clusterrole`) |
-| Host | `byoh:host:<namespace>:<hostname>` in `byoh:hosts` | ByoHosts in all namespaces: create, get, list and watch; `byohosts/status`: get, update and patch; events (`events.k8s.io`): create and patch (`byohost-editor-role`). CertificateSigningRequests: create, get, list and watch (`byoh-csr-creator-clusterrole`). While attached to a ByoMachine: get on only the bootstrap and installation Secrets of that ByoMachine in its namespace (`Role` and `RoleBinding` `byoh-secret-reader-<ByoMachine name>`) |
+| Host | `byoh:host:<namespace>:<hostname>` in `byoh:hosts` | ByoHosts in its own namespace: create, get, list and watch; `byohosts/status`: get, update and patch; events (`events.k8s.io`): create and patch (`RoleBinding` `byohost-editor-<hostname>` referencing `ClusterRole` `byoh-byohost-editor-role`). CertificateSigningRequests: create, get, list and watch (`byoh-csr-creator-clusterrole`). While attached to a ByoMachine: get on only the bootstrap and installation Secrets of that ByoMachine in its namespace (`Role` and `RoleBinding` `byoh-secret-reader-<ByoMachine name>`) |
 | BYOH controller manager | the ServiceAccount `byoh-controller-manager` in `byoh-system` | `manager-role`, which includes all the verbs on Secrets in all namespaces, Roles and RoleBindings in all namespaces, the resources of BYOH, and the approval of the CSRs of the signer `kubernetes.io/kube-apiserver-client` |
 
 An agent creates the ByoHost of its host, and then writes only its status (see [Host lifecycle](host_lifecycle.md#who-writes-each-field)). The ByoHost webhook checks the creation, the update and the deletion of ByoHosts, and the update of their status:
@@ -213,7 +218,7 @@ When the certificate has expired, for example after the host was off for a long 
   kubectl -n kube-system delete secret bootstrap-token-<token ID>
   ```
 
-- Kubernetes cannot revoke a client certificate. When you remove a host, delete its ByoHost after its Machine is deleted, and remove the kubeconfig and the private key of the host from it (`sudo apt purge byoh-hostagent` with the package removes `/root/.byoh`). The certificate of the host stays valid until it expires, with the permissions of the group `byoh:hosts`. A shorter `--certExpiryDuration` shortens this period. Until then, the host can also renew the certificate: ByoAdmission approves the renewal of a host whose certificate is valid, even after its ByoHost is deleted. If a host may be compromised, the only ways to stop its certificate earlier are to remove the permissions of the group `byoh:hosts`, which stops all the hosts, or to rotate the CA of the cluster. With `MANUAL_CSR_APPROVAL`, you can deny its renewals, but its certificate stays valid until it expires.
+- Kubernetes cannot revoke a client certificate. When you remove a host, delete its ByoHost after its Machine is deleted, and remove the kubeconfig and the private key of the host from it (`sudo apt purge byoh-hostagent` with the package removes `/root/.byoh`). Deleting the ByoHost also garbage-collects its `byohost-editor-<hostname>` RoleBinding, which removes its ByoHost and event permissions in its namespace. However, the certificate of the host stays valid until it expires, with the permissions of the group `byoh:hosts` (CSR creation). A shorter `--certExpiryDuration` shortens this period. Until then, the host can also renew the certificate: ByoAdmission approves the renewal of a host whose certificate is valid and recreates its RoleBinding, even after its ByoHost is deleted. If a host may be compromised, the only ways to stop its certificate earlier are to remove the permissions of the group `byoh:hosts`, which stops all the hosts, or to rotate the CA of the cluster. With `MANUAL_CSR_APPROVAL`, you can deny its renewals, but its certificate stays valid until it expires.
 - Check the CSRs with `kubectl get csr`. The condition of a denied CSR tells why:
 
   ```shell
@@ -226,5 +231,4 @@ When the certificate has expired, for example after the host was off for a long 
 
 The following are known, and are planned to be changed:
 
-- A host can list and watch ByoHosts in all namespaces because `byohost-editor-clusterrolebinding` is cluster-wide (it cannot read the Secrets that other ByoHosts refer to). Planned: scope `ByoHost` permissions to the host's own namespace with a `RoleBinding`.
 - `byoh:hosts` can create its own ByoHost and renew its certificate even after an administrator deletes its ByoHost. Planned: limit ByoHost creation to initial registration and check that the ByoHost exists before approving a renewal CSR.
