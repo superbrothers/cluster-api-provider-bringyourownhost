@@ -55,16 +55,16 @@ func (hr *HostRegistrar) Register(hostName, namespace string) error {
 	return hr.UpdateHost(ctx, byoHost)
 }
 
-// UpdateHost updates the network interface, the host platform details and the
-// agent info in the status of the host
+// UpdateHost updates the host platform details and the agent info in the
+// status of the host, and records the default network interface name for
+// bootstrap templates.
 func (hr *HostRegistrar) UpdateHost(ctx context.Context, byoHost *infrastructurev1beta1.ByoHost) error {
-	klog.Info("Add Network Info")
 	helper, err := v1beta1patch.NewHelper(byoHost, hr.K8sClient)
 	if err != nil {
 		return err
 	}
 
-	byoHost.Status.Network = hr.GetNetworkStatus()
+	hr.ByoHostInfo.DefaultNetworkInterfaceName = discoverDefaultNetworkInterface()
 
 	klog.Info("Attach Host Platform details")
 	if byoHost.Status.HostInfo, err = hr.getHostInfo(); err != nil {
@@ -78,34 +78,24 @@ func (hr *HostRegistrar) UpdateHost(ctx context.Context, byoHost *infrastructure
 	return helper.Patch(ctx, byoHost)
 }
 
-// GetNetworkStatus returns the network interface(s) status for the host
-func (hr *HostRegistrar) GetNetworkStatus() []infrastructurev1beta1.NetworkStatus {
-	Network := make([]infrastructurev1beta1.NetworkStatus, 0)
-
+// discoverDefaultNetworkInterface returns the name of the network interface
+// that holds the default gateway IP, or "" if it cannot be determined.
+func discoverDefaultNetworkInterface() string {
 	defaultIP, err := gateway.DiscoverInterface()
 	if err != nil {
-		return Network
+		return ""
 	}
 
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return Network
+		return ""
 	}
 
 	for _, iface := range ifaces {
-		netStatus := infrastructurev1beta1.NetworkStatus{}
-
-		if iface.Flags&net.FlagUp > 0 {
-			netStatus.Connected = true
-		}
-
-		netStatus.MACAddr = iface.HardwareAddr.String()
 		addrs, err := iface.Addrs()
 		if err != nil {
 			continue
 		}
-
-		netStatus.NetworkInterfaceName = iface.Name
 		for _, addr := range addrs {
 			var ip net.IP
 			switch v := addr.(type) {
@@ -115,14 +105,11 @@ func (hr *HostRegistrar) GetNetworkStatus() []infrastructurev1beta1.NetworkStatu
 				ip = v.IP
 			}
 			if ip.String() == defaultIP.String() {
-				netStatus.IsDefault = true
-				hr.ByoHostInfo.DefaultNetworkInterfaceName = netStatus.NetworkInterfaceName
+				return iface.Name
 			}
-			netStatus.IPAddrs = append(netStatus.IPAddrs, addr.String())
 		}
-		Network = append(Network, netStatus)
 	}
-	return Network
+	return ""
 }
 
 // getHostInfo gets the host platform details.

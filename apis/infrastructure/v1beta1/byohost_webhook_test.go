@@ -199,7 +199,6 @@ var _ = Describe("ByohostWebhook", func() {
 			ph, err := v1beta1patch.NewHelper(byoHost, ValidUserK8sClient)
 			Expect(err).NotTo(HaveOccurred())
 			byoHost.Status.HostInfo.Architecture = "arm64"
-			byoHost.Status.Network = []byohv1beta1.NetworkStatus{{NetworkInterfaceName: "eth0", IsDefault: true}}
 			Expect(ph.Patch(ctx, byoHost)).To(Succeed())
 
 			updated := &byohv1beta1.ByoHost{}
