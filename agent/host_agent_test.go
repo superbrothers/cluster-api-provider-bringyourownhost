@@ -128,8 +128,18 @@ var _ = Describe("Agent", func() {
 			hostName, err = os.Hostname()
 			Expect(err).NotTo(HaveOccurred())
 
+			// Pre-create the ByoHost as ByoAdmission does when approving the
+			// initial CSR.
+			byoHost := &infrastructurev1beta1.ByoHost{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      hostName,
+					Namespace: ns.Name,
+					Labels:    map[string]string{"site": "apac"},
+				},
+			}
+			Expect(k8sClient.Create(ctx, byoHost)).NotTo(HaveOccurred())
+
 			runner = setupTestInfra(ctx, hostName, getKubeConfig().Name(), ns)
-			runner.CommandArgs["--label"] = "site=apac"
 
 			byoHostContainer, err = runner.SetupByoDockerHost()
 			Expect(err).NotTo(HaveOccurred())
@@ -166,7 +176,7 @@ var _ = Describe("Agent", func() {
 			}).ShouldNot(BeNil())
 		})
 
-		It("should register the BYOHost with the passed labels", func() {
+		It("should preserve the labels on the existing BYOHost", func() {
 			byoHostLookupKey := types.NamespacedName{Name: hostName, Namespace: ns.Name}
 			createdByoHost := &infrastructurev1beta1.ByoHost{}
 			Eventually(func() map[string]string {
@@ -457,6 +467,15 @@ var _ = Describe("Agent", func() {
 
 			hostName, err = os.Hostname()
 			Expect(err).NotTo(HaveOccurred())
+
+			byoHost := &infrastructurev1beta1.ByoHost{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      hostName,
+					Namespace: ns.Name,
+				},
+			}
+			Expect(k8sClient.Create(ctx, byoHost)).NotTo(HaveOccurred())
+
 			runner = setupTestInfra(ctx, hostName, getKubeConfig().Name(), ns)
 
 			byoHostContainer, err = runner.SetupByoDockerHost()

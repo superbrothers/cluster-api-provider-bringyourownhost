@@ -11,9 +11,7 @@ import (
 	"strings"
 
 	v1 "k8s.io/api/admission/v1"
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
@@ -73,13 +71,15 @@ func HostCSRGenerateName(namespace, name string) string {
 
 // Handle handles all the requests for ByoHost resource.
 //
-// An agent creates the ByoHost of its host, and then writes only its status:
-// the controller writes the spec, and the administrators write the labels and
-// the annotations (docs/host_lifecycle.md). RBAC lets the agents create
-// ByoHosts and update their status; this webhook limits each agent to its own
-// ByoHost, and rejects what RBAC rejects too, as a second line of defense. The
-// requests of the other users, such as the manager, the administrators and
-// clusterctl, are left to RBAC, except the deletion of a ByoHost in use.
+// ByoAdmission creates the ByoHost when approving the initial CSR, and an
+// agent writes only the status of its own ByoHost: the controller writes the
+// spec, and the administrators write the labels and the annotations
+// (docs/host_lifecycle.md). RBAC lets the agents update only the status of
+// ByoHosts; this webhook limits each agent to its own ByoHost, and rejects
+// what RBAC rejects too (including creation and deletion), as a second line of
+// defense. The requests of the other users, such as the manager, the
+// administrators and clusterctl, are left to RBAC, except the deletion of a
+// ByoHost in use.
 //
 //nolint:gocritic
 func (v *ByoHostValidator) Handle(ctx context.Context, req admission.Request) admission.Response {
@@ -110,7 +110,7 @@ func checkHostName(req *admission.Request, byoHost *ByoHost) *admission.Response
 	if userName == HostUsername(byoHost.Namespace, byoHost.Name) {
 		return nil
 	}
-	response := admission.Denied(fmt.Sprintf("%s cannot %s ByoHost %s/%s: a member of %s can create, and update the status of, only the ByoHost of the namespace and the name in its username %s<namespace>:<name>", userName, verb(req), byoHost.Namespace, byoHost.Name, HostsGroup, HostUsernamePrefix))
+	response := admission.Denied(fmt.Sprintf("%s cannot %s ByoHost %s/%s: a member of %s can update the status of only the ByoHost of the namespace and the name in its username %s<namespace>:<name>", userName, verb(req), byoHost.Namespace, byoHost.Name, HostsGroup, HostUsernamePrefix))
 	return &response
 }
 
@@ -128,14 +128,10 @@ func (v *ByoHostValidator) handleCreate(req *admission.Request) admission.Respon
 	if err := v.decoder.Decode(*req, byoHost); err != nil {
 		return admission.Errored(http.StatusBadRequest, err)
 	}
-	if !isHost(req) {
-		return admission.Allowed("")
-	}
-	if response := checkHostName(req, byoHost); response != nil {
-		return *response
-	}
-	if errs := validateHostCreate(byoHost); len(errs) > 0 {
-		return admission.Denied(fmt.Sprintf("%s cannot create ByoHost %s/%s: %s", req.UserInfo.Username, byoHost.Namespace, byoHost.Name, errs.ToAggregate().Error()))
+	// The agents never create ByoHosts; ByoAdmission creates them on initial
+	// registration.
+	if isHost(req) {
+		return admission.Denied(fmt.Sprintf("%s cannot create ByoHost %s/%s: a member of %s cannot create ByoHosts", req.UserInfo.Username, byoHost.Namespace, byoHost.Name, HostsGroup))
 	}
 	return admission.Allowed("")
 }
@@ -173,51 +169,4 @@ func (v *ByoHostValidator) handleDelete(req *admission.Request) admission.Respon
 		return admission.Denied(fmt.Sprintf("cannot delete ByoHost %s while it is attached to ByoMachine %s (spec.byoMachineRef)", byoHost.Name, byoHost.Spec.ByoMachineRef.Name))
 	}
 	return admission.Allowed("")
-}
-
-// validateHostCreate validates a ByoHost that an agent creates. The agent
-// creates it with the labels of its --label flags, and with nothing else
-// (agent/registration/host_registrar.go). The API server drops the status of a
-// ByoHost in a creation.
-func validateHostCreate(byoHost *ByoHost) field.ErrorList {
-	var errs field.ErrorList
-	metadata := field.NewPath("metadata")
-	for _, key := range sortedKeys(byoHost.Labels) {
-		if isReservedKey(key) {
-			errs = append(errs, field.Forbidden(metadata.Child("labels").Key(key), "a host cannot set the labels of Cluster API and BYOH"))
-		}
-	}
-	if len(byoHost.Annotations) > 0 {
-		errs = append(errs, field.Forbidden(metadata.Child("annotations"), "a host cannot set annotations"))
-	}
-	if len(byoHost.OwnerReferences) > 0 {
-		errs = append(errs, field.Forbidden(metadata.Child("ownerReferences"), "a host cannot set owner references"))
-	}
-	if len(byoHost.Finalizers) > 0 {
-		errs = append(errs, field.Forbidden(metadata.Child("finalizers"), "a host cannot set finalizers"))
-	}
-	if !apiequality.Semantic.DeepEqual(byoHost.Spec, ByoHostSpec{}) {
-		errs = append(errs, field.Forbidden(field.NewPath("spec"), "only the controller sets the spec"))
-	}
-	return errs
-}
-
-// isReservedKey returns whether a label key belongs to Cluster API or BYOH:
-// its prefix is cluster.x-k8s.io or a subdomain of it, such as
-// byoh.infrastructure.cluster.x-k8s.io.
-func isReservedKey(key string) bool {
-	prefix, _, found := strings.Cut(key, "/")
-	if !found {
-		return false
-	}
-	return prefix == "cluster.x-k8s.io" || strings.HasSuffix(prefix, ".cluster.x-k8s.io")
-}
-
-func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for key := range m {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	return keys
 }

@@ -106,7 +106,7 @@ var _ = Describe("ByohostWebhook", func() {
 		var byoHost *byohv1beta1.ByoHost
 		BeforeEach(func() {
 			byoHost = newByoHost("host1")
-			Expect(ValidUserK8sClient.Create(ctx, byoHost)).Should(Succeed())
+			Expect(k8sClient.Create(ctx, byoHost)).Should(Succeed())
 		})
 		AfterEach(func() {
 			deleteByoHost(byoHost)
@@ -153,47 +153,30 @@ var _ = Describe("ByohostWebhook", func() {
 			deleteByoHost(byoHost)
 		})
 
-		It("should allow the agent to create its ByoHost with the labels of --label", func() {
-			byoHost.Labels = map[string]string{"role": "worker"}
-			Expect(ValidUserK8sClient.Create(ctx, byoHost)).Should(Succeed())
+		It("should not let the agent of the host create it with RBAC", func() {
+			err := ValidUserK8sClient.Create(ctx, byoHost)
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "%v", err)
+			Expect(err.Error()).To(ContainSubstring(`User "byoh:host:default:host1" cannot create resource "byohosts"`))
 		})
 
-		It("should reject the request from an invalid user", func() {
+		It("should not let an invalid user in byoh:hosts create it with RBAC", func() {
 			err := InvalidUserK8sClient.Create(ctx, byoHost)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("test-user cannot create ByoHost default/host1"))
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "%v", err)
+			Expect(err.Error()).To(ContainSubstring(`User "test-user" cannot create resource "byohosts"`))
 		})
 
-		It("should reject the request from the agent of another host whose name is contained", func() {
-			byoHost.Name = "host10"
-			err := ValidUserK8sClient.Create(ctx, byoHost)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("byoh:host:default:host1 cannot create ByoHost default/host10"))
-		})
+		It("should reject the request from an agent in the webhook even when RBAC allows it", func() {
+			host3 := newByoHost("host3")
+			DeferCleanup(deleteByoHost, host3)
+			grantToHost3("create")
 
-		It("should reject a ByoHost with a label of Cluster API", func() {
-			byoHost.Labels = map[string]string{"cluster.x-k8s.io/cluster-name": "cluster1"}
-			err := ValidUserK8sClient.Create(ctx, byoHost)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("byoh:host:default:host1 cannot create ByoHost default/host1: metadata.labels[cluster.x-k8s.io/cluster-name]"))
-		})
-
-		It("should reject a ByoHost that is attached to a ByoMachine", func() {
-			byoHost.Spec.ByoMachineRef = &byohv1beta1.ByoMachineReference{Name: "byomachine1", UID: "uid-of-byomachine1"}
-			err := ValidUserK8sClient.Create(ctx, byoHost)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("byoh:host:default:host1 cannot create ByoHost default/host1: spec: Forbidden: only the controller sets the spec"))
-		})
-
-		// The identity of a host includes the namespace of its ByoHost, so
-		// that the agent of a host cannot register the host again in another
-		// namespace with other labels.
-		It("should reject the agent creating a ByoHost of its name in another namespace", func() {
-			byoHost.Namespace = createNamespace("byohost-webhook-other")
-			byoHost.Labels = map[string]string{"role": "control-plane"}
-			err := ValidUserK8sClient.Create(ctx, byoHost)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("byoh:host:default:host1 cannot create ByoHost byohost-webhook-other/host1"))
+			Eventually(func() string {
+				err := Host3K8sClient.Create(ctx, host3)
+				if err == nil {
+					return ""
+				}
+				return err.Error()
+			}).Should(Equal(denied("byoh:host:default:host3 cannot create ByoHost default/host3: a member of byoh:hosts cannot create ByoHosts")))
 		})
 
 		It("should allow the request from an administrator", func() {
@@ -206,7 +189,7 @@ var _ = Describe("ByohostWebhook", func() {
 		BeforeEach(func() {
 			byoHost = newByoHost("host1")
 			byoHost.Labels = map[string]string{"role": "worker"}
-			Expect(ValidUserK8sClient.Create(ctx, byoHost)).Should(Succeed())
+			Expect(k8sClient.Create(ctx, byoHost)).Should(Succeed())
 		})
 		AfterEach(func() {
 			deleteByoHost(byoHost)

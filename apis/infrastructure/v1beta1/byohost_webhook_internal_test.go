@@ -64,7 +64,7 @@ var _ = Describe("ByohostWebhook/Unit", func() {
 		return v1.UserInfo{Username: name, Groups: []string{"byoh:hosts", "system:authenticated"}}
 	}
 	nameDeniedMessage := func(userName, verb, name string) string {
-		return fmt.Sprintf("%s cannot %s ByoHost default/%s: a member of byoh:hosts can create, and update the status of, only the ByoHost of the namespace and the name in its username byoh:host:<namespace>:<name>", userName, verb, name)
+		return fmt.Sprintf("%s cannot %s ByoHost default/%s: a member of byoh:hosts can update the status of only the ByoHost of the namespace and the name in its username byoh:host:<namespace>:<name>", userName, verb, name)
 	}
 	notHosts := []TableEntry{
 		Entry("an administrator", v1.UserInfo{Username: "kubernetes-admin", Groups: []string{"kubeadm:cluster-admins", "system:authenticated"}}),
@@ -73,113 +73,73 @@ var _ = Describe("ByohostWebhook/Unit", func() {
 		Entry("a username of two parts", v1.UserInfo{Username: "system:admin"}),
 	}
 
-	// The requests to create a ByoHost and to update its status are both
-	// limited to the ByoHost of the agent.
-	for _, request := range []struct {
-		operation   admissionv1.Operation
-		subResource string
-		verb        string
-	}{
-		{admissionv1.Create, "", "create"},
-		{admissionv1.Update, "status", updateStatusVerb},
-	} {
-		Context(fmt.Sprintf("When ByoHost gets a request to %s it", request.verb), func() {
-			It("Should allow the request from the agent of the host", func() {
-				resp := v.Handle(context.TODO(), newRequest(request.operation, request.subResource, newByoHost("host1"), agent("byoh:host:default:host1")))
-				Expect(resp.AdmissionResponse.Allowed).To(BeTrue())
-			})
-
-			DescribeTable("Should reject the request from an agent of another host",
-				func(userName, name string) {
-					resp := v.Handle(context.TODO(), newRequest(request.operation, request.subResource, newByoHost(name), agent(userName)))
-					Expect(resp.AdmissionResponse.Allowed).To(BeFalse())
-					Expect(resp.AdmissionResponse.Result.Message).To(Equal(nameDeniedMessage(userName, request.verb, name)))
-				},
-				Entry("another host", "byoh:host:default:host2", "host1"),
-				Entry("a host whose name contains the name of the agent's host", "byoh:host:default:host1", "host10"),
-				Entry("a host whose name is contained in the name of the agent's host", "byoh:host:default:host10", "host1"),
-				Entry("the host of the same name in another namespace", "byoh:host:other:host1", "host1"),
-				Entry("a namespace whose name contains the namespace of the agent's host", "byoh:host:default2:host1", "host1"),
-			)
-
-			DescribeTable("Should reject the request from a member of byoh:hosts without the username of an agent",
-				func(userName string) {
-					var resp admission.Response
-					Expect(func() {
-						resp = v.Handle(context.TODO(), newRequest(request.operation, request.subResource, newByoHost("host1"), agent(userName)))
-					}).NotTo(Panic())
-					Expect(resp.AdmissionResponse.Allowed).To(BeFalse())
-					Expect(resp.AdmissionResponse.Result.Message).To(Equal(nameDeniedMessage(userName, request.verb, "host1")))
-				},
-				Entry("a username without colons", "test-user"),
-				Entry("a username of two parts", "byoh:host"),
-				Entry("the prefix only", "byoh:host:"),
-				Entry("a username without a namespace", "byoh:host:host1"),
-				Entry("a username with the namespace only", "byoh:host:default:"),
-				Entry("a username with another prefix", "system:node:host1"),
-			)
-
-			DescribeTable("Should leave the request from a user that is not a member of byoh:hosts to RBAC",
-				func(user v1.UserInfo) {
-					var resp admission.Response
-					Expect(func() {
-						resp = v.Handle(context.TODO(), newRequest(request.operation, request.subResource, newByoHost("host1"), user))
-					}).NotTo(Panic())
-					Expect(resp.AdmissionResponse.Allowed).To(BeTrue())
-				},
-				notHosts,
-			)
-		})
-	}
-
-	Context("When ByoHost gets a request to create it", func() {
-		It("Should allow the agent to create its ByoHost with the labels of --label", func() {
-			byoHost := newByoHost("host1")
-			byoHost.Labels = map[string]string{"role": "worker", "example.com/site": "tokyo"}
-			resp := v.Handle(context.TODO(), newRequest(admissionv1.Create, "", byoHost, agent("byoh:host:default:host1")))
+	Context("When ByoHost gets a request to update the status of it", func() {
+		It("Should allow the request from the agent of the host", func() {
+			resp := v.Handle(context.TODO(), newRequest(admissionv1.Update, "status", newByoHost("host1"), agent("byoh:host:default:host1")))
 			Expect(resp.AdmissionResponse.Allowed).To(BeTrue())
 		})
 
-		DescribeTable("Should reject a ByoHost with what only the controller and the administrators set",
-			func(mutate func(*ByoHost), field string) {
-				byoHost := newByoHost("host1")
-				mutate(byoHost)
-				resp := v.Handle(context.TODO(), newRequest(admissionv1.Create, "", byoHost, agent("byoh:host:default:host1")))
+		DescribeTable("Should reject the request from an agent of another host",
+			func(userName, name string) {
+				resp := v.Handle(context.TODO(), newRequest(admissionv1.Update, "status", newByoHost(name), agent(userName)))
 				Expect(resp.AdmissionResponse.Allowed).To(BeFalse())
-				Expect(resp.AdmissionResponse.Result.Message).To(HavePrefix("byoh:host:default:host1 cannot create ByoHost default/host1: " + field))
+				Expect(resp.AdmissionResponse.Result.Message).To(Equal(nameDeniedMessage(userName, updateStatusVerb, name)))
 			},
-			Entry("a label of Cluster API", func(h *ByoHost) {
-				h.Labels = map[string]string{"cluster.x-k8s.io/cluster-name": "cluster1"}
-			}, "metadata.labels[cluster.x-k8s.io/cluster-name]"),
-			Entry("a label of BYOH", func(h *ByoHost) {
-				h.Labels = map[string]string{"byoh.infrastructure.cluster.x-k8s.io/byomachine-name": "byomachine1"}
-			}, "metadata.labels[byoh.infrastructure.cluster.x-k8s.io/byomachine-name]"),
-			Entry("an annotation", func(h *ByoHost) {
-				h.Annotations = map[string]string{"cluster.x-k8s.io/paused": ""}
-			}, "metadata.annotations"),
-			Entry("an owner reference", func(h *ByoHost) {
-				h.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Secret", Name: "secret1", UID: "uid-of-secret1"}}
-			}, "metadata.ownerReferences"),
-			Entry("a finalizer", func(h *ByoHost) {
-				h.Finalizers = []string{"example.com/finalizer"}
-			}, "metadata.finalizers"),
-			Entry("the ByoMachine", func(h *ByoHost) {
-				h.Spec.ByoMachineRef = &ByoMachineReference{Name: "byomachine1", UID: "uid-of-byomachine1"}
-			}, "spec"),
-			Entry("a request of a reset", func(h *ByoHost) {
-				h.Spec.ResetRequested = true
-			}, "spec"),
-			Entry("the bootstrap data", func(h *ByoHost) {
-				h.Spec.BootstrapSecret = &SecretReference{Name: "byomachine1"}
-			}, "spec"),
+			Entry("another host", "byoh:host:default:host2", "host1"),
+			Entry("a host whose name contains the name of the agent's host", "byoh:host:default:host1", "host10"),
+			Entry("a host whose name is contained in the name of the agent's host", "byoh:host:default:host10", "host1"),
+			Entry("the host of the same name in another namespace", "byoh:host:other:host1", "host1"),
+			Entry("a namespace whose name contains the namespace of the agent's host", "byoh:host:default2:host1", "host1"),
 		)
 
-		It("Should not take a label whose prefix only ends with cluster.x-k8s.io as one of Cluster API", func() {
-			byoHost := newByoHost("host1")
-			byoHost.Labels = map[string]string{"examplecluster.x-k8s.io/role": "worker"}
-			resp := v.Handle(context.TODO(), newRequest(admissionv1.Create, "", byoHost, agent("byoh:host:default:host1")))
-			Expect(resp.AdmissionResponse.Allowed).To(BeTrue())
-		})
+		DescribeTable("Should reject the request from a member of byoh:hosts without the username of an agent",
+			func(userName string) {
+				var resp admission.Response
+				Expect(func() {
+					resp = v.Handle(context.TODO(), newRequest(admissionv1.Update, "status", newByoHost("host1"), agent(userName)))
+				}).NotTo(Panic())
+				Expect(resp.AdmissionResponse.Allowed).To(BeFalse())
+				Expect(resp.AdmissionResponse.Result.Message).To(Equal(nameDeniedMessage(userName, updateStatusVerb, "host1")))
+			},
+			Entry("a username without colons", "test-user"),
+			Entry("a username of two parts", "byoh:host"),
+			Entry("the prefix only", "byoh:host:"),
+			Entry("a username without a namespace", "byoh:host:host1"),
+			Entry("a username with the namespace only", "byoh:host:default:"),
+			Entry("a username with another prefix", "system:node:host1"),
+		)
+
+		DescribeTable("Should leave the request from a user that is not a member of byoh:hosts to RBAC",
+			func(user v1.UserInfo) {
+				var resp admission.Response
+				Expect(func() {
+					resp = v.Handle(context.TODO(), newRequest(admissionv1.Update, "status", newByoHost("host1"), user))
+				}).NotTo(Panic())
+				Expect(resp.AdmissionResponse.Allowed).To(BeTrue())
+			},
+			notHosts,
+		)
+	})
+
+	Context("When ByoHost gets a request to create it", func() {
+		DescribeTable("Should reject the request from any member of byoh:hosts",
+			func(userName string) {
+				resp := v.Handle(context.TODO(), newRequest(admissionv1.Create, "", newByoHost("host1"), agent(userName)))
+				Expect(resp.AdmissionResponse.Allowed).To(BeFalse())
+				Expect(resp.AdmissionResponse.Result.Message).To(Equal(fmt.Sprintf("%s cannot create ByoHost default/host1: a member of byoh:hosts cannot create ByoHosts", userName)))
+			},
+			Entry("the agent of the host itself", "byoh:host:default:host1"),
+			Entry("an agent of another host", "byoh:host:default:host2"),
+			Entry("a member without an agent username", "test-user"),
+		)
+
+		DescribeTable("Should leave the request from a user that is not a member of byoh:hosts to RBAC",
+			func(user v1.UserInfo) {
+				resp := v.Handle(context.TODO(), newRequest(admissionv1.Create, "", newByoHost("host1"), user))
+				Expect(resp.AdmissionResponse.Allowed).To(BeTrue())
+			},
+			notHosts,
+		)
 	})
 
 	Context("When ByoHost gets a request to update it other than its status", func() {

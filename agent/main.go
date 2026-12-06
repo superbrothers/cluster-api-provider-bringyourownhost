@@ -87,7 +87,7 @@ func setupflags() {
 
 	flag.StringVar(&namespace, "namespace", "default", "Namespace in the management cluster where you would like to register this host")
 	flag.Int64Var(&certExpiryDuration, "certExpiryDuration", registration.ExpirationSeconds, "Duration (in seconds) for the expiration of the host certificates")
-	flag.Var(&labels, "label", "labels to attach to the ByoHost CR in the form labelname=labelVal for e.g. '--label site=apac --label cores=2'")
+	flag.Var(&labels, "label", "deprecated and ignored: ByoHost is created by ByoAdmission and labels are managed by administrators")
 	flag.StringVar(&metricsbindaddress, "metricsbindaddress", "127.0.0.1:8080", "metricsbindaddress is the TCP address that the controller should bind to for serving prometheus metrics over HTTP without authentication. It can be set to \"0\" to disable the metrics serving")
 	flag.BoolVar(&skipInstallation, "skip-installation", false, "If you want to skip installation of the kubernetes component binaries")
 	flag.BoolVar(&printVersion, "version", false, "Print the version of the agent")
@@ -167,9 +167,12 @@ func main() {
 		logger.Error(renewalErr, "certificate renewal failed to start")
 		os.Exit(1)
 	}
+	if len(labels) > 0 {
+		logger.Info("the --label flag is deprecated and ignored; ByoHost is created by ByoAdmission and labels must be set by administrators")
+	}
 	k8sClient := getClient(logger, config)
 	registration.LocalHostRegistrar = &registration.HostRegistrar{K8sClient: k8sClient}
-	err = registration.LocalHostRegistrar.Register(hostName, namespace, labels)
+	err = registration.LocalHostRegistrar.Register(hostName, namespace)
 	if err != nil {
 		logger.Error(err, "error registering host %s registration in namespace %s", hostName, namespace)
 		return
