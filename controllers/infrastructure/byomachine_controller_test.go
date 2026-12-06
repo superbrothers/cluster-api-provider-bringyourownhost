@@ -1431,6 +1431,77 @@ var _ = Describe("Controllers/ByomachineController", func() {
 			Expect(apierrors.IsForbidden(hostClient.Get(ctx, client.ObjectKeyFromObject(bootstrapSecret), &corev1.Secret{}))).To(BeTrue())
 			Expect(apierrors.IsForbidden(hostClient.Get(ctx, client.ObjectKeyFromObject(installationSecret), &corev1.Secret{}))).To(BeTrue())
 		})
+
+		It("should not delete a Role or RoleBinding with the same name that is not controlled by the ByoMachine", func() {
+			rbacKey := types.NamespacedName{
+				Namespace: byoMachine.Namespace,
+				Name:      "byoh-secret-reader-" + byoMachine.Name,
+			}
+
+			foreignRole := &rbacv1.Role{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      rbacKey.Name,
+					Namespace: rbacKey.Namespace,
+				},
+				Rules: []rbacv1.PolicyRule{{
+					APIGroups: []string{""},
+					Resources: []string{"configmaps"},
+					Verbs:     []string{"get"},
+				}},
+			}
+			Expect(k8sClientUncached.Create(ctx, foreignRole)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClientUncached.Delete(ctx, foreignRole)
+			})
+
+			foreignRoleBinding := &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      rbacKey.Name,
+					Namespace: rbacKey.Namespace,
+				},
+				RoleRef: rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName,
+					Kind:     "Role",
+					Name:     foreignRole.Name,
+				},
+				Subjects: []rbacv1.Subject{{
+					APIGroup: rbacv1.GroupName,
+					Kind:     rbacv1.UserKind,
+					Name:     "unrelated-user",
+				}},
+			}
+			Expect(k8sClientUncached.Create(ctx, foreignRoleBinding)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClientUncached.Delete(ctx, foreignRoleBinding)
+			})
+			WaitForObjectsToBePopulatedInCache(foreignRole, foreignRoleBinding)
+
+			ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
+			Expect(err).NotTo(HaveOccurred())
+			byoMachine.Finalizers = append(byoMachine.Finalizers, infrastructurev1beta1.MachineFinalizer)
+			Expect(ph.Patch(ctx, byoMachine)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
+				return len(object.(*infrastructurev1beta1.ByoMachine).Finalizers) > 0
+			})
+
+			Expect(k8sClientUncached.Delete(ctx, byoMachine)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
+				return !object.(*infrastructurev1beta1.ByoMachine).DeletionTimestamp.IsZero()
+			})
+
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			gotRole := &rbacv1.Role{}
+			Expect(k8sClientUncached.Get(ctx, rbacKey, gotRole)).To(Succeed())
+			Expect(gotRole.UID).To(Equal(foreignRole.UID))
+
+			gotRoleBinding := &rbacv1.RoleBinding{}
+			Expect(k8sClientUncached.Get(ctx, rbacKey, gotRoleBinding)).To(Succeed())
+			Expect(gotRoleBinding.UID).To(Equal(foreignRoleBinding.UID))
+
+			Expect(apierrors.IsNotFound(k8sClientUncached.Get(ctx, byoMachineLookupKey, &infrastructurev1beta1.ByoMachine{}))).To(BeTrue())
+		})
 	})
 })
 

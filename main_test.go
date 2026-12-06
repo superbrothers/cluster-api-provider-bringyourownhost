@@ -35,6 +35,13 @@ func TestManagerClientOptions(t *testing.T) {
 	}
 }
 
+func TestManagerControllerOptions(t *testing.T) {
+	opts := managerControllerOptions()
+	if opts.RecoverPanic == nil || !*opts.RecoverPanic {
+		t.Fatalf("managerControllerOptions().RecoverPanic = %v, want true", opts.RecoverPanic)
+	}
+}
+
 func TestManagerSecretReadsWithoutListWatchRBAC(t *testing.T) {
 	testEnv := &envtest.Environment{}
 	adminCfg, err := testEnv.Start()
