@@ -1,0 +1,27 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: restrict-csr-creation
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["certificates.k8s.io"]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["certificatesigningrequests"]
+  matchConditions:
+  - name: byoh-requester
+    expression: >-
+      has(request.userInfo.groups) &&
+      request.userInfo.groups.exists(g, g in ['byoh:hosts', 'system:bootstrappers:byoh'])
+  validations:
+  - expression: "object.spec.signerName == 'kubernetes.io/kube-apiserver-client'"
+    message: "BYOH requesters may only create CSRs for signer kubernetes.io/kube-apiserver-client"
+    reason: Forbidden
+  - expression: >-
+      has(object.spec.usages) &&
+      object.spec.usages.exists(u, u == 'client auth') &&
+      object.spec.usages.all(u, u in ['client auth', 'digital signature', 'key encipherment'])
+    message: "BYOH requesters may only create CSRs with client auth usages"
+    reason: Forbidden

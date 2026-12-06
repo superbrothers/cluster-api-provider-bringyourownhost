@@ -874,4 +874,178 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 			Expect(updatedCSR.Status.Conditions).To(BeEmpty())
 		})
 	})
+
+	Context("When enforcing the CSR creation ValidatingAdmissionPolicy", func() {
+		var (
+			k8sClientUncached client.Client
+			hostClient        client.Client
+			bootstrapClient   client.Client
+		)
+
+		loadRBACManifest := func(filename string) client.Object {
+			data, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", filename))
+			Expect(err).NotTo(HaveOccurred())
+			obj, _, err := scheme.Codecs.UniversalDeserializer().Decode(data, nil, nil)
+			Expect(err).NotTo(HaveOccurred())
+			clientObj, ok := obj.(client.Object)
+			Expect(ok).To(BeTrue())
+			return clientObj
+		}
+
+		newCSR := func(signerName string, usages []certv1.KeyUsage) *certv1.CertificateSigningRequest {
+			csr, err := builder.CertificateSigningRequest(
+				"test-csr-"+util.RandomString(6),
+				hostUser,
+				infrastructurev1beta1.HostsGroup,
+				2048,
+			).WithSignerName(signerName).WithUsages(usages...).Build()
+			Expect(err).NotTo(HaveOccurred())
+			return csr
+		}
+
+		BeforeEach(func() {
+			var err error
+			k8sClientUncached, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
+			Expect(err).NotTo(HaveOccurred())
+
+			manifests := []string{
+				"byoh_csr_creator_clusterrole.yaml",
+				"byoh_csr_creator_clusterrolebinding.yaml",
+				"csr_creation_policy.yaml",
+				"csr_creation_policy_binding.yaml",
+			}
+			for _, name := range manifests {
+				obj := loadRBACManifest(name)
+				Expect(k8sClientUncached.Create(ctx, obj)).To(Succeed())
+				DeferCleanup(func() {
+					Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, obj))).To(Succeed())
+				})
+			}
+
+			hostCfg := rest.CopyConfig(cfg)
+			hostCfg.Impersonate = rest.ImpersonationConfig{
+				UserName: hostUser,
+				Groups:   hostGroups,
+			}
+			hostClient, err = client.New(hostCfg, client.Options{Scheme: scheme.Scheme})
+			Expect(err).NotTo(HaveOccurred())
+
+			bootstrapCfg := rest.CopyConfig(cfg)
+			bootstrapCfg.Impersonate = rest.ImpersonationConfig{
+				UserName: bootstrapUser,
+				Groups:   bootstrapGroups,
+			}
+			bootstrapClient, err = client.New(bootstrapCfg, client.Options{Scheme: scheme.Scheme})
+			Expect(err).NotTo(HaveOccurred())
+
+			// Wait until kube-apiserver activates the ValidatingAdmissionPolicyBinding.
+			Eventually(func() string {
+				probe := newCSR(certv1.KubeletServingSignerName, []certv1.KeyUsage{
+					certv1.UsageDigitalSignature,
+					certv1.UsageKeyEncipherment,
+					certv1.UsageServerAuth,
+				})
+				err := hostClient.Create(ctx, probe, client.DryRunAll)
+				if err == nil {
+					return ""
+				}
+				return err.Error()
+			}, 10*time.Second, 100*time.Millisecond).Should(ContainSubstring("kubernetes.io/kube-apiserver-client"))
+		})
+
+		It("should allow byoh:hosts and system:bootstrappers:byoh to create valid kube-apiserver-client CSRs", func() {
+			for _, tc := range []struct {
+				name   string
+				cli    client.Client
+				usages []certv1.KeyUsage
+			}{
+				{
+					name:   "host with client auth",
+					cli:    hostClient,
+					usages: []certv1.KeyUsage{certv1.UsageClientAuth},
+				},
+				{
+					name:   "host with digital signature, key encipherment and client auth",
+					cli:    hostClient,
+					usages: []certv1.KeyUsage{certv1.UsageDigitalSignature, certv1.UsageKeyEncipherment, certv1.UsageClientAuth},
+				},
+				{
+					name:   "bootstrap token with client auth",
+					cli:    bootstrapClient,
+					usages: []certv1.KeyUsage{certv1.UsageClientAuth},
+				},
+			} {
+				By(tc.name)
+				csr := newCSR(certv1.KubeAPIServerClientSignerName, tc.usages)
+				Expect(tc.cli.Create(ctx, csr)).To(Succeed())
+				DeferCleanup(func() {
+					Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, csr))).To(Succeed())
+				})
+			}
+		})
+
+		It("should reject CSRs with disallowed signer or usages from byoh:hosts and system:bootstrappers:byoh", func() {
+			for _, tc := range []struct {
+				name            string
+				cli             client.Client
+				signerName      string
+				usages          []certv1.KeyUsage
+				expectedMessage string
+			}{
+				{
+					name:            "host with kubelet-serving signer",
+					cli:             hostClient,
+					signerName:      certv1.KubeletServingSignerName,
+					usages:          []certv1.KeyUsage{certv1.UsageDigitalSignature, certv1.UsageKeyEncipherment, certv1.UsageServerAuth},
+					expectedMessage: "BYOH requesters may only create CSRs for signer kubernetes.io/kube-apiserver-client",
+				},
+				{
+					name:            "bootstrap token with kubelet-serving signer",
+					cli:             bootstrapClient,
+					signerName:      certv1.KubeletServingSignerName,
+					usages:          []certv1.KeyUsage{certv1.UsageDigitalSignature, certv1.UsageKeyEncipherment, certv1.UsageServerAuth},
+					expectedMessage: "BYOH requesters may only create CSRs for signer kubernetes.io/kube-apiserver-client",
+				},
+				{
+					name:            "host with server auth usage",
+					cli:             hostClient,
+					signerName:      certv1.KubeAPIServerClientSignerName,
+					usages:          []certv1.KeyUsage{certv1.UsageClientAuth, certv1.UsageServerAuth},
+					expectedMessage: "BYOH requesters may only create CSRs with client auth usages",
+				},
+				{
+					name:            "bootstrap token with server auth usage",
+					cli:             bootstrapClient,
+					signerName:      certv1.KubeAPIServerClientSignerName,
+					usages:          []certv1.KeyUsage{certv1.UsageServerAuth},
+					expectedMessage: "BYOH requesters may only create CSRs with client auth usages",
+				},
+				{
+					name:            "host without client auth usage",
+					cli:             hostClient,
+					signerName:      certv1.KubeAPIServerClientSignerName,
+					usages:          []certv1.KeyUsage{certv1.UsageDigitalSignature},
+					expectedMessage: "BYOH requesters may only create CSRs with client auth usages",
+				},
+			} {
+				By(tc.name)
+				csr := newCSR(tc.signerName, tc.usages)
+				err := tc.cli.Create(ctx, csr)
+				Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected Forbidden for %s, got %v", tc.name, err)
+				Expect(err.Error()).To(ContainSubstring(tc.expectedMessage))
+			}
+		})
+
+		It("should not affect CSRs created by an administrator outside BYOH groups", func() {
+			csr := newCSR(certv1.KubeletServingSignerName, []certv1.KeyUsage{
+				certv1.UsageDigitalSignature,
+				certv1.UsageKeyEncipherment,
+				certv1.UsageServerAuth,
+			})
+			Expect(k8sClientUncached.Create(ctx, csr)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, csr))).To(Succeed())
+			})
+		})
+	})
 })
