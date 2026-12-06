@@ -321,14 +321,16 @@ var _ = Describe("Multitenancy guardrails", func() {
 			hostDynamic, err := dynamic.NewForConfig(hostCfg)
 			Expect(err).NotTo(HaveOccurred())
 
-			// Sanity check: the host can operate in its own namespace (tenant-a).
-			ownHost := &infrastructurev1beta1.ByoHost{
-				ObjectMeta: metav1.ObjectMeta{Name: hostAName, Namespace: tenantANamespace},
-			}
-			Expect(hostClient.Create(testCtx, ownHost)).To(Succeed())
+			// Sanity check: the host can operate on its ByoHost created by ByoAdmission
+			// in its own namespace (tenant-a), but cannot create ByoHosts itself.
+			ownHost := &infrastructurev1beta1.ByoHost{}
+			Expect(hostClient.Get(testCtx, client.ObjectKey{Namespace: tenantANamespace, Name: hostAName}, ownHost)).To(Succeed())
 			DeferCleanup(func() {
 				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(testCtx, ownHost))).To(Succeed())
 			})
+			Expect(apierrors.IsForbidden(hostClient.Create(testCtx, &infrastructurev1beta1.ByoHost{
+				ObjectMeta: metav1.ObjectMeta{Name: hostAName + "-extra", Namespace: tenantANamespace},
+			}))).To(BeTrue())
 			ownHost.Status.HostInfo.Architecture = "amd64"
 			Expect(hostClient.Status().Update(testCtx, ownHost)).To(Succeed())
 			ownEvent := newHostEvent(tenantANamespace, hostAName)
