@@ -10,13 +10,17 @@ import (
 
 	infrastructurev1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/common/bootstraptoken"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/clientcmd"
 	clientcmdlatest "k8s.io/client-go/tools/clientcmd/api/latest"
 	bootstraputil "k8s.io/cluster-bootstrap/token/util"
 	v1beta1patch "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -34,6 +38,7 @@ const (
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=bootstrapkubeconfigs,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=bootstrapkubeconfigs/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=bootstrapkubeconfigs/finalizers,verbs=update
+//+kubebuilder:rbac:groups="",resources=secrets,verbs=create;delete
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -49,6 +54,25 @@ func (r *BootstrapKubeconfigReconciler) Reconcile(ctx context.Context, req ctrl.
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
+	}
+
+	if !bootstrapKubeconfig.DeletionTimestamp.IsZero() {
+		return r.reconcileDelete(ctx, bootstrapKubeconfig)
+	}
+
+	// Add the finalizer before creating the bootstrap token Secret in kube-system
+	// so that deletion cleans up the cross-namespace Secret.
+	if !controllerutil.ContainsFinalizer(bootstrapKubeconfig, infrastructurev1beta1.BootstrapKubeconfigFinalizer) {
+		var helper *v1beta1patch.Helper
+		helper, err = v1beta1patch.NewHelper(bootstrapKubeconfig, r.Client)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		controllerutil.AddFinalizer(bootstrapKubeconfig, infrastructurev1beta1.BootstrapKubeconfigFinalizer)
+		err = helper.Patch(ctx, bootstrapKubeconfig)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	// There already is bootstrap-kubeconfig data associated with this object
@@ -101,6 +125,57 @@ func (r *BootstrapKubeconfigReconciler) Reconcile(ctx context.Context, req ctrl.
 	bootstrapKubeconfig.Status.BootstrapKubeconfigData = &bootstrapKubeconfigDataStr
 
 	return ctrl.Result{}, helper.Patch(ctx, bootstrapKubeconfig)
+}
+
+func (r *BootstrapKubeconfigReconciler) reconcileDelete(ctx context.Context, bootstrapKubeconfig *infrastructurev1beta1.BootstrapKubeconfig) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+
+	if !controllerutil.ContainsFinalizer(bootstrapKubeconfig, infrastructurev1beta1.BootstrapKubeconfigFinalizer) {
+		return ctrl.Result{}, nil
+	}
+
+	if bootstrapKubeconfig.Status.BootstrapKubeconfigData != nil {
+		secretName, err := bootstrapTokenSecretName(*bootstrapKubeconfig.Status.BootstrapKubeconfigData)
+		if err != nil {
+			logger.Error(err, "Failed to parse bootstrap token from status.bootstrapKubeconfigData; skipping Secret deletion")
+		} else if secretName != "" {
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      secretName,
+					Namespace: metav1.NamespaceSystem,
+				},
+			}
+			if err := r.Client.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+
+	helper, err := v1beta1patch.NewHelper(bootstrapKubeconfig, r.Client)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	controllerutil.RemoveFinalizer(bootstrapKubeconfig, infrastructurev1beta1.BootstrapKubeconfigFinalizer)
+	return ctrl.Result{}, helper.Patch(ctx, bootstrapKubeconfig)
+}
+
+func bootstrapTokenSecretName(kubeconfigData string) (string, error) {
+	if kubeconfigData == "" {
+		return "", nil
+	}
+	cfg, err := clientcmd.Load([]byte(kubeconfigData))
+	if err != nil {
+		return "", err
+	}
+	authInfo, ok := cfg.AuthInfos[infrastructurev1beta1.DefaultAuth]
+	if !ok || authInfo == nil || authInfo.Token == "" {
+		return "", nil
+	}
+	tokenID, _, err := bootstraptoken.GetTokenIDSecretFromBootstrapToken(authInfo.Token)
+	if err != nil {
+		return "", err
+	}
+	return bootstraputil.BootstrapTokenSecretName(tokenID), nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
