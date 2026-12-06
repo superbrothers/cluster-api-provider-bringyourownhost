@@ -12,6 +12,8 @@ resources:
 - byohost_editor_role.yaml
 - byoh_csr_creator_clusterrole.yaml
 - byoh_csr_creator_clusterrolebinding.yaml
+- csr_creation_policy.yaml
+- csr_creation_policy_binding.yaml
 # Bind this ClusterRole to the clients that read the /metrics endpoint,
 # such as Prometheus.
 - metrics_reader_role.yaml

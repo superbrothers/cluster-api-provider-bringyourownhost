@@ -192,6 +192,8 @@ An agent creates the ByoHost of its host, and then writes only its status (see [
 - The requests of the other users, such as the controller manager and the administrators, are left to RBAC.
 - Nobody can delete a ByoHost while it is attached to a ByoMachine (`spec.byoMachineRef`). See [When a host is not reset](host_lifecycle.md#when-a-host-is-not-reset) for a host that is not reset.
 
+The `ValidatingAdmissionPolicy` `byoh-restrict-csr-creation` restricts CSR creation by members of `system:bootstrappers:byoh` and `byoh:hosts` to the signer `kubernetes.io/kube-apiserver-client` and `client auth` usages (`client auth`, optionally with `digital signature` and `key encipherment`), so they cannot create CSRs for other signers. Requests from other users are not affected. `byoh-csr-creator-clusterrole` still grants cluster-wide `get`, `list` and `watch` on CSRs because client-go's `csr.WaitForCertificate` and `certificate.NewManager` wait for issuance via list-and-watch and Kubernetes RBAC cannot scope those verbs by requester; CSR objects contain only the public certificate request, issued certificate and metadata (no private keys), and kube-controller-manager garbage-collects approved or denied CSRs after about an hour.
+
 ## Certificate lifetime and renewal
 
 The certificate of a host is valid for `--certExpiryDuration` seconds of the agent (365 days by default), up to the `--cluster-signing-duration` of kube-controller-manager.

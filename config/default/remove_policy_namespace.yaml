@@ -1,0 +1,18 @@
+# kustomize v5.7 does not yet know that ValidatingAdmissionPolicy and
+# ValidatingAdmissionPolicyBinding are cluster-scoped and adds metadata.namespace
+# from config/default/kustomization.yaml. Strip it after the namespace transformer runs.
+# The preceding add makes the remove idempotent if a future kustomize version omits it.
+apiVersion: builtin
+kind: PatchTransformer
+metadata:
+  name: remove-policy-namespace
+patch: |-
+  - op: add
+    path: /metadata/namespace
+    value: ""
+  - op: remove
+    path: /metadata/namespace
+target:
+  group: admissionregistration.k8s.io
+  version: v1
+  kind: ValidatingAdmissionPolicy(Binding)?

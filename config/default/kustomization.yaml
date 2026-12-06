@@ -68,3 +68,6 @@ vars:
 
 configurations:
   - kustomizeconfig.yaml
+
+transformers:
+  - remove_policy_namespace.yaml
