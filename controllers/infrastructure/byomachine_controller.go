@@ -551,9 +551,12 @@ func (r *ByoMachineReconciler) setInstallationSecretForByoHost(ctx context.Conte
 	if !found || secret == nil {
 		return ctrl.Result{}, fmt.Errorf("installation secret not set on ready installerconfig %s %s", installerConfig.GetKind(), installerConfig.GetName())
 	}
-	secretRef := &corev1.ObjectReference{}
+	secretRef := &infrav1.SecretReference{}
 	if err = runtime.DefaultUnstructuredConverter.FromUnstructured(secret, secretRef); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to convert unstructured field, %s", err.Error())
+	}
+	if secretRef.Name == "" {
+		return ctrl.Result{}, fmt.Errorf("installation secret name not set on ready installerconfig %s %s", installerConfig.GetKind(), installerConfig.GetName())
 	}
 	// Grant the host read access to the installation Secret before exposing it
 	// on the ByoHost, so that the agent can read it immediately.
@@ -574,16 +577,13 @@ func hostSecretReaderRBACName(byoMachineName string) string {
 // the ByoMachine granting the attached ByoHost user get access only to the
 // referenced Secrets. Both objects are owned by the ByoMachine so that garbage
 // collection removes them even if the finalizer is removed manually.
-func (r *ByoMachineReconciler) reconcileHostSecretRBAC(ctx context.Context, machineScope *byoMachineScope, secretRefs ...*corev1.ObjectReference) error {
+func (r *ByoMachineReconciler) reconcileHostSecretRBAC(ctx context.Context, machineScope *byoMachineScope, secretRefs ...*infrav1.SecretReference) error {
 	host := machineScope.ByoHost
 	byoMachine := machineScope.ByoMachine
 	var secretNames []string
 	for _, ref := range secretRefs {
 		if ref == nil || ref.Name == "" {
 			continue
-		}
-		if ref.Namespace != "" && ref.Namespace != byoMachine.Namespace {
-			return fmt.Errorf("secret %s/%s is not in the namespace %s of ByoMachine %s", ref.Namespace, ref.Name, byoMachine.Namespace, byoMachine.Name)
 		}
 		secretNames = append(secretNames, ref.Name)
 	}
@@ -752,10 +752,8 @@ func (r *ByoMachineReconciler) attachByoHost(ctx context.Context, machineScope *
 		Name: machineScope.ByoMachine.Name,
 		UID:  machineScope.ByoMachine.UID,
 	}
-	host.Spec.BootstrapSecret = &corev1.ObjectReference{
-		Kind:      "Secret",
-		Namespace: machineScope.ByoMachine.Namespace,
-		Name:      *machineScope.Machine.Spec.Bootstrap.DataSecretName,
+	host.Spec.BootstrapSecret = &infrav1.SecretReference{
+		Name: *machineScope.Machine.Spec.Bootstrap.DataSecretName,
 	}
 	// Clear what an earlier attachment may have left, when an administrator
 	// has detached the host by hand.

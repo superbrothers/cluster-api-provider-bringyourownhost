@@ -4,7 +4,6 @@
 package v1beta1
 
 import (
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
@@ -37,15 +36,25 @@ type ByoHostSpec struct {
 	ResetRequested bool `json:"resetRequested,omitempty"`
 
 	// BootstrapSecret is the Secret with the bootstrap data of the Machine of
-	// the ByoMachine in ByoMachineRef.
+	// the ByoMachine in ByoMachineRef, in the namespace of the ByoHost.
 	// +optional
-	BootstrapSecret *corev1.ObjectReference `json:"bootstrapSecret,omitempty"`
+	BootstrapSecret *SecretReference `json:"bootstrapSecret,omitempty"`
 
 	// InstallationSecret is the Secret with the scripts that install and
 	// uninstall the Kubernetes components, which the installer controller
-	// generates for the ByoMachine in ByoMachineRef.
+	// generates for the ByoMachine in ByoMachineRef, in the namespace of the
+	// ByoHost.
 	// +optional
-	InstallationSecret *corev1.ObjectReference `json:"installationSecret,omitempty"`
+	InstallationSecret *SecretReference `json:"installationSecret,omitempty"`
+}
+
+// SecretReference refers to a Secret in the same namespace as the referencing object.
+type SecretReference struct {
+	// Name is the name of the Secret.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
 }
 
 // ByoMachineReference refers to a ByoMachine in the namespace of the ByoHost.

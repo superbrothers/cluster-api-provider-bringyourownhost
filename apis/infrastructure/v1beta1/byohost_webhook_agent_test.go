@@ -14,7 +14,6 @@ import (
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/agent/registration"
 	byohv1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/test/builder"
-	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -132,8 +131,8 @@ var _ = Describe("ByohostWebhook with the agent", func() {
 			})
 			patchSpec(func(spec *byohv1beta1.ByoHostSpec) {
 				spec.ByoMachineRef = &byohv1beta1.ByoMachineReference{Name: "byomachine1", UID: "uid-of-byomachine1"}
-				spec.BootstrapSecret = &corev1.ObjectReference{Kind: "Secret", Namespace: "default", Name: "byomachine1"}
-				spec.InstallationSecret = &corev1.ObjectReference{Kind: "Secret", Namespace: "default", Name: "byomachine1-installation"}
+				spec.BootstrapSecret = &byohv1beta1.SecretReference{Name: "byomachine1"}
+				spec.InstallationSecret = &byohv1beta1.SecretReference{Name: "byomachine1-installation"}
 			})
 
 			By("installing the components and bootstrapping the node")

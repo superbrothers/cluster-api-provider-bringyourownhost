@@ -157,10 +157,8 @@ var _ = Describe("Byohost Agent Tests", func() {
 			})
 
 			It("should return an error if we fail to load the bootstrap secret", func() {
-				byoHost.Spec.BootstrapSecret = &corev1.ObjectReference{
-					Kind:      "Secret",
-					Namespace: "non-existent",
-					Name:      "non-existent",
+				byoHost.Spec.BootstrapSecret = &infrastructurev1beta1.SecretReference{
+					Name: "non-existent",
 				}
 				Expect(patchHelper.Patch(ctx, byoHost, v1beta1patch.WithStatusObservedGeneration{})).NotTo(HaveOccurred())
 
@@ -190,10 +188,8 @@ runCmd:
 						Build()
 					Expect(k8sClient.Create(ctx, bootstrapSecret)).NotTo(HaveOccurred())
 
-					byoHost.Spec.BootstrapSecret = &corev1.ObjectReference{
-						Kind:      "Secret",
-						Namespace: bootstrapSecret.Namespace,
-						Name:      bootstrapSecret.Name,
+					byoHost.Spec.BootstrapSecret = &infrastructurev1beta1.SecretReference{
+						Name: bootstrapSecret.Name,
 					}
 
 					Expect(patchHelper.Patch(ctx, byoHost, v1beta1patch.WithStatusObservedGeneration{})).NotTo(HaveOccurred())
@@ -245,10 +241,8 @@ runCmd:
 				})
 
 				It("should return an error if we fail to load the installation secret", func() {
-					byoHost.Spec.InstallationSecret = &corev1.ObjectReference{
-						Kind:      "Secret",
-						Namespace: "non-existent",
-						Name:      "non-existent",
+					byoHost.Spec.InstallationSecret = &infrastructurev1beta1.SecretReference{
+						Name: "non-existent",
 					}
 					Expect(patchHelper.Patch(ctx, byoHost, v1beta1patch.WithStatusObservedGeneration{})).NotTo(HaveOccurred())
 
@@ -279,10 +273,8 @@ runCmd:
 							Build()
 						Expect(k8sClient.Create(ctx, installationSecret)).NotTo(HaveOccurred())
 
-						byoHost.Spec.InstallationSecret = &corev1.ObjectReference{
-							Kind:      "Secret",
-							Namespace: installationSecret.Namespace,
-							Name:      installationSecret.Name,
+						byoHost.Spec.InstallationSecret = &infrastructurev1beta1.SecretReference{
+							Name: installationSecret.Name,
 						}
 
 						Expect(patchHelper.Patch(ctx, byoHost, v1beta1patch.WithStatusObservedGeneration{})).NotTo(HaveOccurred())
@@ -373,10 +365,8 @@ runCmd:
 							WithKeyData("install", "test").
 							Build()
 						Expect(k8sClient.Create(ctx, invalidInstallationSecret)).NotTo(HaveOccurred())
-						byoHost.Spec.InstallationSecret = &corev1.ObjectReference{
-							Kind:      "Secret",
-							Namespace: invalidInstallationSecret.Namespace,
-							Name:      invalidInstallationSecret.Name,
+						byoHost.Spec.InstallationSecret = &infrastructurev1beta1.SecretReference{
+							Name: invalidInstallationSecret.Name,
 						}
 						Expect(patchHelper.Patch(ctx, byoHost, v1beta1patch.WithStatusObservedGeneration{})).NotTo(HaveOccurred())
 
@@ -395,10 +385,8 @@ runCmd:
 
 					It("should return error if installation secrent does not exists", func() {
 						fakeCommandRunner.RunCmdReturns(errors.New("failed to execute install script"))
-						byoHost.Spec.InstallationSecret = &corev1.ObjectReference{
-							Kind:      "Secret",
-							Namespace: "non-existent",
-							Name:      "non-existent",
+						byoHost.Spec.InstallationSecret = &infrastructurev1beta1.SecretReference{
+							Name: "non-existent",
 						}
 						Expect(patchHelper.Patch(ctx, byoHost, v1beta1patch.WithStatusObservedGeneration{})).NotTo(HaveOccurred())
 

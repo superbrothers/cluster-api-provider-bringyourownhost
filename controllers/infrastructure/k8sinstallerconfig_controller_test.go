@@ -397,8 +397,7 @@ var _ = Describe("Controllers/K8sInstallerConfigController", func() {
 			err = k8sClientUncached.Get(ctx, installerSecretLookupKey, createdSecret)
 			Expect(err).ToNot(HaveOccurred())
 
-			Expect(updatedConfig.Status.InstallationSecret.Name).Should(Equal(createdSecret.Name))
-			Expect(updatedConfig.Status.InstallationSecret.Namespace).Should(Equal(createdSecret.Namespace))
+			Expect(updatedConfig.Status.InstallationSecret).Should(Equal(&infrav1.SecretReference{Name: createdSecret.Name}))
 		})
 
 		It("should be add secret reference to K8sInstallerConfig even if secret already exists", func() {
@@ -437,8 +436,7 @@ var _ = Describe("Controllers/K8sInstallerConfigController", func() {
 			err = k8sClientUncached.Get(ctx, k8sInstallerConfigLookupKey, updatedConfig)
 			Expect(err).ToNot(HaveOccurred())
 
-			Expect(updatedConfig.Status.InstallationSecret.Name).Should(Equal(createdSecret.Name))
-			Expect(updatedConfig.Status.InstallationSecret.Namespace).Should(Equal(createdSecret.Namespace))
+			Expect(updatedConfig.Status.InstallationSecret).Should(Equal(&infrav1.SecretReference{Name: createdSecret.Name}))
 		})
 
 		It("should be make K8sInstallerConfig ready after secret creation", func() {

@@ -12,7 +12,6 @@ import (
 	. "github.com/onsi/gomega"
 	admissionv1 "k8s.io/api/admission/v1"
 	v1 "k8s.io/api/authentication/v1"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -171,7 +170,7 @@ var _ = Describe("ByohostWebhook/Unit", func() {
 				h.Spec.ResetRequested = true
 			}, "spec"),
 			Entry("the bootstrap data", func(h *ByoHost) {
-				h.Spec.BootstrapSecret = &corev1.ObjectReference{Kind: "Secret", Namespace: "default", Name: "byomachine1"}
+				h.Spec.BootstrapSecret = &SecretReference{Name: "byomachine1"}
 			}, "spec"),
 		)
 

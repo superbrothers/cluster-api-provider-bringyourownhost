@@ -52,7 +52,7 @@ If someone wants to implement their own installer controller then they need to f
 1. Must have a `status` field with the following:
     1. Required fields:
         1. `Ready` (boolean): indicates the installation secret has been generated and is ready
-        2. `InstallationSecret` (ObjectReference): reference to installation secret
+        2. `installationSecret` (`SecretReference` with `name`): reference to the installation secret in the same namespace
     2. Optional fields:
         1. `failureReason` (string): indicates there is a fatal problem reconciling the installer configuration; meant to be suitable for programmatic interpretation
         2. `failureMessage` (string): indicates there is a fatal problem reconciling the installer configuration; meant to be a more descriptive value than `failureReason`
@@ -68,7 +68,7 @@ If someone wants to implement their own installer controller then they need to f
     - _`install`_ (string): contains installation bash script
     - _`uninstall`_ (string): contains uninstallation bash script
   - The `byoh agent` runs the scripts with bash as they are.
-- Set `status.installationSecret` to the generated secret object reference
+- Set `status.installationSecret` to the generated secret reference (`name`)
 - Set `status.ready = true`
 - Patch the resource to persist changes
 

@@ -291,22 +291,16 @@ var _ = Describe("Agent", func() {
 				fakeBootstrapSecret := builder.Secret(ns.Name, fakeBootstrapSecret).Build()
 				err := k8sClient.Create(ctx, fakeBootstrapSecret)
 				Expect(err).ToNot(HaveOccurred())
-				byoHost.Spec.BootstrapSecret = &corev1.ObjectReference{
-					Kind:      "Secret",
-					Namespace: byoMachine.Namespace,
-					Name:      fakeBootstrapSecret.Name,
+				byoHost.Spec.BootstrapSecret = &infrastructurev1beta1.SecretReference{
+					Name: fakeBootstrapSecret.Name,
 				}
 
 				fakeInstallationSecret := builder.Secret(ns.Name, fakeInstallationSecret).WithData("echo install-k8s").Build()
 				err = k8sClient.Create(ctx, fakeInstallationSecret)
 				Expect(err).ToNot(HaveOccurred())
 
-				byoHost.Spec.InstallationSecret = &corev1.ObjectReference{
-					APIVersion: fakeInstallationSecret.APIVersion,
-					Kind:       fakeInstallationSecret.Kind,
-					Namespace:  fakeInstallationSecret.Namespace,
-					Name:       fakeInstallationSecret.Name,
-					UID:        fakeInstallationSecret.UID,
+				byoHost.Spec.InstallationSecret = &infrastructurev1beta1.SecretReference{
+					Name: fakeInstallationSecret.Name,
 				}
 
 				Expect(patchHelper.Patch(ctx, byoHost, v1beta1patch.WithStatusObservedGeneration{})).NotTo(HaveOccurred())
