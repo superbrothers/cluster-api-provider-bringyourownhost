@@ -193,6 +193,8 @@ var _ = Describe("Controllers/K8sInstallerConfigController", func() {
 				Architecture:    "amd64",
 				OperatingSystem: "linux",
 				OSImage:         "Ubuntu 26.04.1 LTS",
+				OSID:            "ubuntu",
+				OSVersionID:     "26.04",
 			}
 			v1beta1conditions.Set(byoMachine, &clusterv1beta1.Condition{
 				Type:   infrav1.BYOHostReady,
@@ -237,11 +239,28 @@ var _ = Describe("Controllers/K8sInstallerConfigController", func() {
 		It("should throw error if os distribution is not supported", func() {
 			ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
 			Expect(err).ShouldNot(HaveOccurred())
-			unsupportedOsDist := "unsupportedOsDist"
-			byoMachine.Status.HostInfo.OSImage = unsupportedOsDist
+			unsupportedOSID := "unsupported-os"
+			byoMachine.Status.HostInfo.OSID = unsupportedOSID
 			Expect(ph.Patch(ctx, byoMachine, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
 			WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
-				return object.(*infrav1.ByoMachine).Status.HostInfo.OSImage == unsupportedOsDist
+				return object.(*infrav1.ByoMachine).Status.HostInfo.OSID == unsupportedOSID
+			})
+
+			_, err = k8sInstallerConfigReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: types.NamespacedName{
+					Name:      k8sinstallerConfig.Name,
+					Namespace: k8sinstallerConfig.Namespace}})
+			Expect(err).Should(MatchError("No k8s support for OS"))
+		})
+
+		It("should throw error if os version is not supported", func() {
+			ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
+			Expect(err).ShouldNot(HaveOccurred())
+			unsupportedOSVersionID := "22.04"
+			byoMachine.Status.HostInfo.OSVersionID = unsupportedOSVersionID
+			Expect(ph.Patch(ctx, byoMachine, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
+			WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
+				return object.(*infrav1.ByoMachine).Status.HostInfo.OSVersionID == unsupportedOSVersionID
 			})
 
 			_, err = k8sInstallerConfigReconciler.Reconcile(ctx, reconcile.Request{

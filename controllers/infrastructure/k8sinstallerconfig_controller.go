@@ -148,7 +148,8 @@ func (r *K8sInstallerConfigReconciler) reconcileNormal(ctx context.Context, scop
 
 	k8sVersion := scope.Config.GetAnnotations()[infrav1.K8sVersionAnnotation]
 	spec := scope.Config.Spec
-	installerObj, err := installer.NewInstaller(scope.ByoMachine.Status.HostInfo.OSImage, scope.ByoMachine.Status.HostInfo.Architecture, k8sVersion, &installer.Options{
+	hostInfo := scope.ByoMachine.Status.HostInfo
+	installerObj, err := installer.NewInstaller(hostInfo.OSID, hostInfo.OSVersionID, hostInfo.Architecture, k8sVersion, &installer.Options{
 		KubernetesRepository: spec.KubernetesRepository,
 		ContainerdVersion:    spec.ContainerdVersion,
 		ContainerdReleaseURL: spec.ContainerdReleaseURL,
@@ -156,7 +157,7 @@ func (r *K8sInstallerConfigReconciler) reconcileNormal(ctx context.Context, scop
 		RuncReleaseURL:       spec.RuncReleaseURL,
 	})
 	if err != nil {
-		logger.Error(err, "failed to create installer instance", "osImage", scope.ByoMachine.Status.HostInfo.OSImage, "architecture", scope.ByoMachine.Status.HostInfo.Architecture, "k8sVersion", k8sVersion, "spec", spec)
+		logger.Error(err, "failed to create installer instance", "osID", hostInfo.OSID, "osVersionID", hostInfo.OSVersionID, "architecture", hostInfo.Architecture, "k8sVersion", k8sVersion, "spec", spec)
 		return ctrl.Result{}, err
 	}
 

@@ -11,31 +11,34 @@ import (
 
 var _ = Describe("Byohost Installer Tests", func() {
 	DescribeTable("creates the installer for the supported OS and architecture",
-		func(osImage, arch string) {
-			i, err := installer.NewInstaller(osImage, arch, "v1.36.6", nil)
+		func(osID, osVersionID, arch string) {
+			i, err := installer.NewInstaller(osID, osVersionID, arch, "v1.36.6", nil)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(i.Install()).To(ContainSubstring("ARCH='" + arch + "'"))
 		},
-		Entry("Ubuntu 24.04 on amd64", "Ubuntu 24.04.4 LTS", "amd64"),
-		Entry("Ubuntu 24.04 on arm64", "Ubuntu 24.04 LTS", "arm64"),
-		Entry("Ubuntu 26.04 on amd64", "Ubuntu 26.04.1 LTS", "amd64"),
-		Entry("Ubuntu 26.04 on arm64", "Ubuntu 26.04 LTS", "arm64"),
+		Entry("Ubuntu 24.04 on amd64", "ubuntu", "24.04", "amd64"),
+		Entry("Ubuntu 24.04 on arm64", "ubuntu", "24.04", "arm64"),
+		Entry("Ubuntu 26.04 on amd64", "ubuntu", "26.04", "amd64"),
+		Entry("Ubuntu 26.04 on arm64", "ubuntu", "26.04", "arm64"),
 	)
 
 	DescribeTable("fails for the unsupported OS or architecture",
-		func(osImage, arch string) {
-			_, err := installer.NewInstaller(osImage, arch, "v1.36.6", nil)
+		func(osID, osVersionID, arch string) {
+			_, err := installer.NewInstaller(osID, osVersionID, arch, "v1.36.6", nil)
 			Expect(err).To(MatchError(installer.ErrOsK8sNotSupported))
 		},
-		Entry("Ubuntu 22.04", "Ubuntu 22.04.5 LTS", "amd64"),
-		Entry("Ubuntu 26.10", "Ubuntu 26.10", "amd64"),
-		Entry("another distribution", "Debian GNU/Linux 13 (trixie)", "amd64"),
-		Entry("an unsupported architecture", "Ubuntu 26.04.1 LTS", "riscv64"),
+		Entry("Ubuntu 22.04", "ubuntu", "22.04", "amd64"),
+		Entry("Ubuntu 26.10", "ubuntu", "26.10", "amd64"),
+		Entry("empty OS ID", "", "26.04", "amd64"),
+		Entry("empty OS version ID", "ubuntu", "", "amd64"),
+		Entry("uppercase OS ID", "Ubuntu", "26.04", "amd64"),
+		Entry("another distribution", "debian", "13", "amd64"),
+		Entry("an unsupported architecture", "ubuntu", "26.04", "riscv64"),
 	)
 
 	DescribeTable("fails for the k8s version that is not in the form of vX.Y.Z",
 		func(version string) {
-			_, err := installer.NewInstaller("Ubuntu 26.04.1 LTS", "amd64", version, nil)
+			_, err := installer.NewInstaller("ubuntu", "26.04", "amd64", version, nil)
 			Expect(err).To(MatchError(installer.ErrK8sVersionNotSupported))
 		},
 		Entry("an empty version", ""),
@@ -46,7 +49,7 @@ var _ = Describe("Byohost Installer Tests", func() {
 
 	DescribeTable("fails for the invalid versions of containerd and runc",
 		func(opts installer.Options) {
-			_, err := installer.NewInstaller("Ubuntu 26.04.1 LTS", "amd64", "v1.36.6", &opts)
+			_, err := installer.NewInstaller("ubuntu", "26.04", "amd64", "v1.36.6", &opts)
 			Expect(err).To(MatchError(installer.ErrInvalidVersion))
 		},
 		Entry("containerd with v", installer.Options{ContainerdVersion: "v2.3.7"}),
@@ -55,13 +58,13 @@ var _ = Describe("Byohost Installer Tests", func() {
 	)
 
 	It("fails for containerd older than 2.0.0", func() {
-		_, err := installer.NewInstaller("Ubuntu 26.04.1 LTS", "amd64", "v1.36.6", &installer.Options{ContainerdVersion: "1.7.36"})
+		_, err := installer.NewInstaller("ubuntu", "26.04", "amd64", "v1.36.6", &installer.Options{ContainerdVersion: "1.7.36"})
 		Expect(err).To(MatchError(installer.ErrContainerdVersionNotSupported))
 	})
 
 	DescribeTable("fails for the invalid URLs",
 		func(opts installer.Options) {
-			_, err := installer.NewInstaller("Ubuntu 26.04.1 LTS", "amd64", "v1.36.6", &opts)
+			_, err := installer.NewInstaller("ubuntu", "26.04", "amd64", "v1.36.6", &opts)
 			Expect(err).To(MatchError(installer.ErrInvalidURL))
 		},
 		Entry("a Kubernetes repository without a scheme", installer.Options{KubernetesRepository: "pkgs.k8s.io/core:/stable:"}),
@@ -71,7 +74,7 @@ var _ = Describe("Byohost Installer Tests", func() {
 	)
 
 	It("installs the defaults", func() {
-		i, err := installer.NewInstaller("Ubuntu 26.04.1 LTS", "amd64", "v1.36.6", nil)
+		i, err := installer.NewInstaller("ubuntu", "26.04", "amd64", "v1.36.6", nil)
 		Expect(err).ShouldNot(HaveOccurred())
 		Expect(i.Install()).To(ContainSubstring("KUBERNETES_VERSION='1.36.6'"))
 		Expect(i.Install()).To(ContainSubstring("KUBERNETES_REPOSITORY='https://pkgs.k8s.io/core:/stable:/v1.36/deb/'"))
@@ -83,7 +86,7 @@ var _ = Describe("Byohost Installer Tests", func() {
 	})
 
 	It("installs the given versions from the given URLs", func() {
-		i, err := installer.NewInstaller("Ubuntu 26.04.1 LTS", "amd64", "v1.37.2", &installer.Options{
+		i, err := installer.NewInstaller("ubuntu", "26.04", "amd64", "v1.37.2", &installer.Options{
 			KubernetesRepository: "https://mirror.example.com/kubernetes/",
 			ContainerdVersion:    "2.4.2",
 			ContainerdReleaseURL: "https://mirror.example.com/containerd/",
@@ -99,7 +102,7 @@ var _ = Describe("Byohost Installer Tests", func() {
 	})
 
 	It("installs the systemd unit of containerd", func() {
-		i, err := installer.NewInstaller("Ubuntu 26.04.1 LTS", "amd64", "v1.36.6", nil)
+		i, err := installer.NewInstaller("ubuntu", "26.04", "amd64", "v1.36.6", nil)
 		Expect(err).ShouldNot(HaveOccurred())
 		Expect(i.Install()).To(ContainSubstring("ExecStart=/usr/local/bin/containerd\n"))
 	})

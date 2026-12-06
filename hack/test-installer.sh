@@ -139,15 +139,17 @@ docker run --detach --name "${NAME}" --hostname "${HOSTNAME}" \
     "${IMAGE}" >/dev/null
 wait_for 120 system_is_up || fail "systemd did not start"
 # shellcheck disable=SC2016 # The shell on the host expands it.
-OS_IMAGE=$(on_host bash -c '. /etc/os-release && echo "${PRETTY_NAME}"')
+OS_ID=$(on_host bash -c '. /etc/os-release && echo "${ID}"')
+# shellcheck disable=SC2016 # The shell on the host expands it.
+OS_VERSION_ID=$(on_host bash -c '. /etc/os-release && echo "${VERSION_ID}"')
 ARCH=$(on_host dpkg --print-architecture)
-pass "${OS_IMAGE} on ${ARCH}"
+pass "${OS_ID} ${OS_VERSION_ID} on ${ARCH}"
 
 echo "--- Generate the scripts for ${VERSIONS[*]}"
 (cd "${REPO_ROOT}" && go build -o "${WORK}/installer-scripts" ./hack/installer-scripts)
 for version in "${VERSIONS[@]}"; do
     mkdir -p "${WORK}/${version}"
-    "${WORK}/installer-scripts" --os-image "${OS_IMAGE}" --arch "${ARCH}" \
+    "${WORK}/installer-scripts" --os-id "${OS_ID}" --os-version-id "${OS_VERSION_ID}" --arch "${ARCH}" \
         --kubernetes-version "${version}" --out-dir "${WORK}/${version}"
 done
 pass "generated"
