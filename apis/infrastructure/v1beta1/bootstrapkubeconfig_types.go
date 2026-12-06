@@ -8,6 +8,11 @@ import (
 )
 
 const (
+	// BootstrapKubeconfigFinalizer allows BootstrapKubeconfigReconciler to clean up
+	// the bootstrap token Secret in kube-system associated with BootstrapKubeconfig
+	// before removing it from the API server.
+	BootstrapKubeconfigFinalizer = "bootstrapkubeconfig.infrastructure.cluster.x-k8s.io"
+
 	// DefaultClusterName is the cluster name used in the generated bootstrap-kubeconfig
 	DefaultClusterName = "default-cluster"
 
