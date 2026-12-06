@@ -271,9 +271,7 @@ var _ = Describe("Controllers/ByomachineController", func() {
 				err = k8sClientUncached.Get(ctx, byoHostLookupKey, createdByoHost)
 				Expect(err).ToNot(HaveOccurred())
 				Expect(createdByoHost.Spec.ByoMachineRef).To(Equal(&infrastructurev1beta1.ByoMachineReference{Name: byoMachine.Name, UID: byoMachine.UID}))
-				Expect(createdByoHost.Spec.BootstrapSecret).NotTo(BeNil())
-				Expect(createdByoHost.Spec.BootstrapSecret.Namespace).To(Equal(byoMachine.Namespace))
-				Expect(createdByoHost.Spec.BootstrapSecret.Name).To(Equal(fakeBootstrapSecret))
+				Expect(createdByoHost.Spec.BootstrapSecret).To(Equal(&infrastructurev1beta1.SecretReference{Name: fakeBootstrapSecret}))
 
 				// The controller writes only the spec of the ByoHost.
 				Expect(createdByoHost.GetLabels()).To(BeEmpty())
@@ -440,7 +438,7 @@ var _ = Describe("Controllers/ByomachineController", func() {
 						ph, err := v1beta1patch.NewHelper(byoHost, k8sClientUncached)
 						Expect(err).ShouldNot(HaveOccurred())
 						byoHost.Spec.ResetRequested = true
-						byoHost.Spec.InstallationSecret = &corev1.ObjectReference{Kind: "Secret", Namespace: defaultNamespace, Name: "installation-secret"}
+						byoHost.Spec.InstallationSecret = &infrastructurev1beta1.SecretReference{Name: "installation-secret"}
 						Expect(ph.Patch(ctx, byoHost)).Should(Succeed())
 						reportHostReset(k8sClientUncached, byoHost, byoMachine.UID)
 
@@ -513,11 +511,8 @@ var _ = Describe("Controllers/ByomachineController", func() {
 						Expect(err).ShouldNot(HaveOccurred())
 						k8sInstallerConfig.Status = infrastructurev1beta1.K8sInstallerConfigStatus{
 							Ready: true,
-							InstallationSecret: &corev1.ObjectReference{
-								Kind:       "Secret",
-								Namespace:  defaultNamespace,
-								Name:       "K8sInstallationSecret",
-								APIVersion: "v1",
+							InstallationSecret: &infrastructurev1beta1.SecretReference{
+								Name: "K8sInstallationSecret",
 							},
 						}
 						Expect(ph.Patch(ctx, k8sInstallerConfig, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
@@ -859,7 +854,7 @@ var _ = Describe("Controllers/ByomachineController", func() {
 				// left the fields other than spec.byoMachineRef.
 				byoHost = builder.ByoHost(defaultNamespace, "host-detached-by-hand").Build()
 				byoHost.Spec.ResetRequested = true
-				byoHost.Spec.InstallationSecret = &corev1.ObjectReference{Kind: "Secret", Namespace: defaultNamespace, Name: "installation-secret-of-an-earlier-byomachine"}
+				byoHost.Spec.InstallationSecret = &infrastructurev1beta1.SecretReference{Name: "installation-secret-of-an-earlier-byomachine"}
 				Expect(k8sClientUncached.Create(ctx, byoHost)).Should(Succeed())
 				DeferCleanup(func() {
 					Expect(k8sClientUncached.Delete(ctx, byoHost)).Should(Succeed())
@@ -1388,10 +1383,8 @@ var _ = Describe("Controllers/ByomachineController", func() {
 			})
 			k8sInstallerConfig.Status = infrastructurev1beta1.K8sInstallerConfigStatus{
 				Ready: true,
-				InstallationSecret: &corev1.ObjectReference{
-					Kind:      "Secret",
-					Namespace: defaultNamespace,
-					Name:      installationSecretName,
+				InstallationSecret: &infrastructurev1beta1.SecretReference{
+					Name: installationSecretName,
 				},
 			}
 			Expect(k8sClientUncached.Status().Update(ctx, k8sInstallerConfig)).To(Succeed())

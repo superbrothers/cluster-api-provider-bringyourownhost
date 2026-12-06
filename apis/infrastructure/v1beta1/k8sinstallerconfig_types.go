@@ -4,7 +4,6 @@
 package v1beta1
 
 import (
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -59,9 +58,10 @@ type K8sInstallerConfigStatus struct {
 	// +optional
 	Ready bool `json:"ready,omitempty"`
 
-	// InstallationSecret is an optional reference to a generated installation secret by K8sInstallerConfig controller
+	// InstallationSecret is an optional reference to a generated installation secret by K8sInstallerConfig controller,
+	// in the namespace of the K8sInstallerConfig.
 	// +optional
-	InstallationSecret *corev1.ObjectReference `json:"installationSecret,omitempty"`
+	InstallationSecret *SecretReference `json:"installationSecret,omitempty"`
 }
 
 //+kubebuilder:object:root=true

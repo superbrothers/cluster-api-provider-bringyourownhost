@@ -116,7 +116,13 @@ func (r *HostReconciler) reconcileNormal(ctx context.Context, byoHost *infrastru
 	}
 
 	if !v1beta1conditions.IsTrue(byoHost, infrastructurev1beta1.K8sNodeBootstrapSucceeded) {
-		bootstrapScript, err := r.getBootstrapScript(ctx, byoHost.Spec.BootstrapSecret.Name, byoHost.Spec.BootstrapSecret.Namespace)
+		if byoHost.Spec.BootstrapSecret.Name == "" {
+			err := errors.New("bootstrapSecret name is empty")
+			logger.Error(err, "error getting bootstrap script")
+			r.Recorder.Eventf(byoHost, nil, corev1.EventTypeWarning, "ReadBootstrapSecretFailed", "BootstrapK8sNode", "bootstrap secret name is empty")
+			return ctrl.Result{}, err
+		}
+		bootstrapScript, err := r.getBootstrapScript(ctx, byoHost.Spec.BootstrapSecret.Name, byoHost.Namespace)
 		if err != nil {
 			logger.Error(err, "error getting bootstrap script")
 			r.Recorder.Eventf(byoHost, nil, corev1.EventTypeWarning, "ReadBootstrapSecretFailed", "BootstrapK8sNode", "bootstrap secret %s not found", byoHost.Spec.BootstrapSecret.Name)
@@ -169,8 +175,14 @@ func (r *HostReconciler) reconcileNormal(ctx context.Context, byoHost *infrastru
 // script for the reset of the host.
 func (r *HostReconciler) executeInstallerController(ctx context.Context, byoHost *infrastructurev1beta1.ByoHost) error {
 	logger := ctrl.LoggerFrom(ctx)
+	if byoHost.Spec.InstallationSecret.Name == "" {
+		err := errors.New("installationSecret name is empty")
+		logger.Error(err, "error getting install and uninstall script")
+		r.Recorder.Eventf(byoHost, nil, corev1.EventTypeWarning, "ReadInstallationSecretFailed", "InstallK8sComponents", "installation secret name is empty")
+		return err
+	}
 	secret := &corev1.Secret{}
-	err := r.Client.Get(ctx, types.NamespacedName{Name: byoHost.Spec.InstallationSecret.Name, Namespace: byoHost.Spec.InstallationSecret.Namespace}, secret)
+	err := r.Client.Get(ctx, types.NamespacedName{Name: byoHost.Spec.InstallationSecret.Name, Namespace: byoHost.Namespace}, secret)
 	if err != nil {
 		logger.Error(err, "error getting install and uninstall script")
 		r.Recorder.Eventf(byoHost, nil, corev1.EventTypeWarning, "ReadInstallationSecretFailed", "InstallK8sComponents", "install and uninstall script %s not found", byoHost.Spec.InstallationSecret.Name)

@@ -226,10 +226,8 @@ func (r *K8sInstallerConfigReconciler) storeInstallationData(ctx context.Context
 			return errors.Wrapf(err, "failed to update installation secret for K8sInstallerConfig %s/%s", scope.Config.Namespace, scope.Config.Name)
 		}
 	}
-	scope.Config.Status.InstallationSecret = &corev1.ObjectReference{
-		Kind:      secret.Kind,
-		Namespace: secret.Namespace,
-		Name:      secret.Name,
+	scope.Config.Status.InstallationSecret = &infrav1.SecretReference{
+		Name: secret.Name,
 	}
 	scope.Config.Status.Ready = true
 	logger.Info("created installation secret")

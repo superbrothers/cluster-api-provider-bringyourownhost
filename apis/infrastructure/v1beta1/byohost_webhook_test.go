@@ -56,7 +56,7 @@ func attach(byoHost *byohv1beta1.ByoHost) {
 	ph, err := v1beta1patch.NewHelper(byoHost, k8sClient)
 	Expect(err).NotTo(HaveOccurred())
 	byoHost.Spec.ByoMachineRef = &byohv1beta1.ByoMachineReference{Name: "byomachine1", UID: "uid-of-byomachine1"}
-	byoHost.Spec.BootstrapSecret = &corev1.ObjectReference{Kind: "Secret", Namespace: "default", Name: "byomachine1"}
+	byoHost.Spec.BootstrapSecret = &byohv1beta1.SecretReference{Name: "byomachine1"}
 	Expect(ph.Patch(ctx, byoHost)).To(Succeed())
 }
 
