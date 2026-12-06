@@ -115,7 +115,6 @@ spec:
         apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
         kind: K8sInstallerConfigTemplate
         name: ${CLUSTER_NAME}-control-plane
-        namespace: ${NAMESPACE}
 ---
 apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
 kind: ByoMachineTemplate
@@ -131,7 +130,6 @@ spec:
         apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
         kind: K8sInstallerConfigTemplate
         name: ${CLUSTER_NAME}-md-0
-        namespace: ${NAMESPACE}
 ---
 apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
 kind: K8sInstallerConfigTemplate

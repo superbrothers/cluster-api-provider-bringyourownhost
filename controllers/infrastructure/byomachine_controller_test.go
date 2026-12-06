@@ -5,6 +5,7 @@ package controllers_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -473,9 +474,8 @@ var _ = Describe("Controllers/ByomachineController", func() {
 
 						ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
 						Expect(err).ShouldNot(HaveOccurred())
-						byoMachine.Spec.InstallerRef = &corev1.ObjectReference{
+						byoMachine.Spec.InstallerRef = &infrastructurev1beta1.InstallerReference{
 							Kind:       "K8sInstallerConfigTemplate",
-							Namespace:  defaultNamespace,
 							Name:       defaultK8sInstallerConfigTemplateName,
 							APIVersion: "infrastructure.cluster.x-k8s.io/v1beta1",
 						}
@@ -490,6 +490,22 @@ var _ = Describe("Controllers/ByomachineController", func() {
 						res, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
 						Expect(err).NotTo(HaveOccurred())
 						Expect(res.RequeueAfter).To(Equal(reconciler.RequeuePeriod))
+					})
+
+					It("should return an error if installer config is ready without installationSecret", func() {
+						ph, err := v1beta1patch.NewHelper(k8sInstallerConfig, k8sClientUncached)
+						Expect(err).ShouldNot(HaveOccurred())
+						k8sInstallerConfig.Status = infrastructurev1beta1.K8sInstallerConfigStatus{
+							Ready: true,
+						}
+						Expect(ph.Patch(ctx, k8sInstallerConfig, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
+
+						WaitForObjectToBeUpdatedInCache(k8sInstallerConfig, func(object client.Object) bool {
+							return object.(*infrastructurev1beta1.K8sInstallerConfig).Status.Ready
+						})
+
+						_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+						Expect(err).To(MatchError(ContainSubstring("installation secret not set on ready installerconfig")))
 					})
 
 					It("should patch byohost if installer config is ready", func() {
@@ -1051,11 +1067,9 @@ var _ = Describe("Controllers/ByomachineController", func() {
 			It("should create installer config from the template", func() {
 				ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
 				Expect(err).ShouldNot(HaveOccurred())
-				byoMachine.Spec.InstallerRef = &corev1.ObjectReference{
+				byoMachine.Spec.InstallerRef = &infrastructurev1beta1.InstallerReference{
 					Kind:       "K8sInstallerConfigTemplate",
-					Namespace:  k8sInstallerConfigTemplate.Namespace,
 					Name:       k8sInstallerConfigTemplate.Name,
-					UID:        k8sInstallerConfigTemplate.UID,
 					APIVersion: infrastructurev1beta1.GroupVersion.String(),
 				}
 				Expect(ph.Patch(ctx, byoMachine, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
@@ -1075,6 +1089,111 @@ var _ = Describe("Controllers/ByomachineController", func() {
 				Expect(k8sInstallerConfigTemplate.Spec.Template.Spec).To(Equal(createdK8sInstallerConfig.Spec))
 				Expect(createdK8sInstallerConfig.GetAnnotations()[infrastructurev1beta1.K8sVersionAnnotation]).To(Equal(machine.Spec.Version))
 			})
+
+			It("should only look up installerRef in the ByoMachine namespace and not copy a template from another namespace", func() {
+				anotherNamespace := builder.Namespace("byoh-installer-ref-").Build()
+				Expect(k8sClientUncached.Create(ctx, anotherNamespace)).Should(Succeed())
+
+				otherTemplate := builder.K8sInstallerConfigTemplate(anotherNamespace.Name, "cross-ns-template-").
+					WithKubernetesRepository("https://example.com/cross-ns").
+					Build()
+				Expect(k8sClientUncached.Create(ctx, otherTemplate)).Should(Succeed())
+				DeferCleanup(func() {
+					Expect(k8sClientUncached.Delete(ctx, otherTemplate)).Should(Succeed())
+				})
+				WaitForObjectsToBePopulatedInCache(otherTemplate)
+
+				ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
+				Expect(err).ShouldNot(HaveOccurred())
+				byoMachine.Spec.InstallerRef = &infrastructurev1beta1.InstallerReference{
+					Kind:       "K8sInstallerConfigTemplate",
+					Name:       otherTemplate.Name,
+					APIVersion: infrastructurev1beta1.GroupVersion.String(),
+				}
+				Expect(ph.Patch(ctx, byoMachine, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
+
+				WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
+					return object.(*infrastructurev1beta1.ByoMachine).Spec.InstallerRef != nil
+				})
+
+				_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+				Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+				createdK8sInstallerConfig := &infrastructurev1beta1.K8sInstallerConfig{}
+				err = k8sClientUncached.Get(ctx, byoMachineLookupKey, createdK8sInstallerConfig)
+				Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			})
+
+			It("should reject a disallowed GVK in installerRef with a terminal error", func() {
+				byoMachineTemplate := &infrastructurev1beta1.ByoMachineTemplate{
+					ObjectMeta: metav1.ObjectMeta{
+						GenerateName: "disallowed-template-",
+						Namespace:    defaultNamespace,
+					},
+					Spec: infrastructurev1beta1.ByoMachineTemplateSpec{
+						Template: infrastructurev1beta1.ByoMachineTemplateResource{
+							Spec: infrastructurev1beta1.ByoMachineSpec{},
+						},
+					},
+				}
+				Expect(k8sClientUncached.Create(ctx, byoMachineTemplate)).Should(Succeed())
+				DeferCleanup(func() {
+					Expect(k8sClientUncached.Delete(ctx, byoMachineTemplate)).Should(Succeed())
+				})
+				WaitForObjectsToBePopulatedInCache(byoMachineTemplate)
+
+				ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
+				Expect(err).ShouldNot(HaveOccurred())
+				byoMachine.Spec.InstallerRef = &infrastructurev1beta1.InstallerReference{
+					Kind:       "ByoMachineTemplate",
+					Name:       byoMachineTemplate.Name,
+					APIVersion: infrastructurev1beta1.GroupVersion.String(),
+				}
+				Expect(ph.Patch(ctx, byoMachine, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
+
+				WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
+					return object.(*infrastructurev1beta1.ByoMachine).Spec.InstallerRef != nil
+				})
+
+				_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+				Expect(err).To(HaveOccurred())
+				Expect(errors.Is(err, reconcile.TerminalError(nil))).To(BeTrue())
+				Expect(err.Error()).To(ContainSubstring("is not allowed"))
+
+				createdK8sInstallerConfig := &infrastructurev1beta1.K8sInstallerConfig{}
+				err = k8sClientUncached.Get(ctx, byoMachineLookupKey, createdK8sInstallerConfig)
+				Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+				events := eventutils.CollectEvents(recorder.Events)
+				Expect(events).Should(ContainElement(ContainSubstring("Warning InvalidInstallerRef")))
+			})
+
+			It("should reject an installerRef from another API group with a terminal error", func() {
+				ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
+				Expect(err).ShouldNot(HaveOccurred())
+				byoMachine.Spec.InstallerRef = &infrastructurev1beta1.InstallerReference{
+					Kind:       "K8sInstallerConfigTemplate",
+					Name:       k8sInstallerConfigTemplate.Name,
+					APIVersion: "other.example.com/v1beta1",
+				}
+				Expect(ph.Patch(ctx, byoMachine, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
+
+				WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
+					return object.(*infrastructurev1beta1.ByoMachine).Spec.InstallerRef != nil
+				})
+
+				_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+				Expect(err).To(HaveOccurred())
+				Expect(errors.Is(err, reconcile.TerminalError(nil))).To(BeTrue())
+				Expect(err.Error()).To(ContainSubstring("is not allowed"))
+
+				createdK8sInstallerConfig := &infrastructurev1beta1.K8sInstallerConfig{}
+				err = k8sClientUncached.Get(ctx, byoMachineLookupKey, createdK8sInstallerConfig)
+				Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+				events := eventutils.CollectEvents(recorder.Events)
+				Expect(events).Should(ContainElement(ContainSubstring("Warning InvalidInstallerRef")))
+			})
 		})
 
 		Context("When installer config template resource does not exists", func() {
@@ -1084,9 +1203,8 @@ var _ = Describe("Controllers/ByomachineController", func() {
 
 				ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
 				Expect(err).ShouldNot(HaveOccurred())
-				byoMachine.Spec.InstallerRef = &corev1.ObjectReference{
+				byoMachine.Spec.InstallerRef = &infrastructurev1beta1.InstallerReference{
 					Kind:       "K8sInstallerConfigTemplate",
-					Namespace:  defaultNamespace,
 					Name:       defaultK8sInstallerConfigTemplateName,
 					APIVersion: "infrastructure.cluster.x-k8s.io/v1beta1",
 				}
@@ -1283,9 +1401,8 @@ var _ = Describe("Controllers/ByomachineController", func() {
 
 			ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
 			Expect(err).NotTo(HaveOccurred())
-			byoMachine.Spec.InstallerRef = &corev1.ObjectReference{
+			byoMachine.Spec.InstallerRef = &infrastructurev1beta1.InstallerReference{
 				Kind:       "K8sInstallerConfigTemplate",
-				Namespace:  defaultNamespace,
 				Name:       defaultK8sInstallerConfigTemplateName,
 				APIVersion: "infrastructure.cluster.x-k8s.io/v1beta1",
 			}
