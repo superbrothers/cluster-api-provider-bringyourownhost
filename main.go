@@ -80,6 +80,19 @@ func setFlags() {
 	pflag.Parse()
 }
 
+// managerClientOptions returns client.Options for the controller manager.
+// Caching is disabled for Secrets so the manager does not list or watch Secrets
+// across the cluster and instead reads them directly from the API server.
+func managerClientOptions() client.Options {
+	return client.Options{
+		Cache: &client.CacheOptions{
+			DisableFor: []client.Object{
+				&corev1.Secret{},
+			},
+		},
+	}
+}
+
 // TODO:
 // main() will have lots of 'if', '&&' and '||' which will
 // increase its cyclometric complexity. Ignoring it for now.
@@ -107,6 +120,7 @@ func main() {
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:  scheme,
 		Metrics: *metricsOptions,
+		Client:  managerClientOptions(),
 		WebhookServer: webhook.NewServer(webhook.Options{
 			Port:    9443,
 			TLSOpts: tlsOptions,
@@ -122,21 +136,8 @@ func main() {
 
 	ctx := ctrl.SetupSignalHandler()
 
-	// The ClusterCache reads the kubeconfig Secrets of workload clusters
-	// through this client, which reads from the cache of the manager.
-	secretCachingClient, err := client.New(mgr.GetConfig(), client.Options{
-		HTTPClient: mgr.GetHTTPClient(),
-		Cache: &client.CacheOptions{
-			Reader: mgr.GetCache(),
-		},
-	})
-	if err != nil {
-		setupLog.Error(err, "unable to create secret caching client")
-		os.Exit(1)
-	}
-
 	clusterCache, err := clustercache.SetupWithManager(ctx, mgr, clustercache.Options{
-		SecretClient: secretCachingClient,
+		SecretClient: mgr.GetClient(),
 		Cache:        clustercache.CacheOptions{},
 		Client: clustercache.ClientOptions{
 			UserAgent: remote.DefaultClusterAPIUserAgent("byoh-controller-manager"),
