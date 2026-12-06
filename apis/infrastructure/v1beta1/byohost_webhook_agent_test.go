@@ -88,8 +88,13 @@ var _ = Describe("ByohostWebhook with the agent", func() {
 
 	DescribeTable("should let the agent register the host, provision it and reset it",
 		func(hostLabels map[string]string) {
+			By("creating the ByoHost as ByoAdmission and an administrator do")
+			initialByoHost := newByoHost(key.Name)
+			initialByoHost.Labels = hostLabels
+			Expect(k8sClient.Create(ctx, initialByoHost)).To(Succeed())
+
 			By("registering the host")
-			Expect(registrar.Register(key.Name, key.Namespace, hostLabels)).To(Succeed())
+			Expect(registrar.Register(key.Name, key.Namespace)).To(Succeed())
 			byoHost := getByoHost()
 			Expect(byoHost.Status.HostInfo.OperatingSystem).NotTo(BeEmpty())
 			Expect(byoHost.Status.AgentInfo).NotTo(BeNil())
@@ -182,9 +187,9 @@ var _ = Describe("ByohostWebhook with the agent", func() {
 			Expect(byoHost.Spec).To(Equal(byohv1beta1.ByoHostSpec{}))
 
 			By("registering the host again when the agent restarts")
-			Expect(registrar.Register(key.Name, key.Namespace, hostLabels)).To(Succeed())
+			Expect(registrar.Register(key.Name, key.Namespace)).To(Succeed())
 		},
-		Entry("with the labels of --label", map[string]string{"role": "worker"}),
-		Entry("without --label", nil),
+		Entry("with administrator labels", map[string]string{"role": "worker"}),
+		Entry("without labels", nil),
 	)
 })

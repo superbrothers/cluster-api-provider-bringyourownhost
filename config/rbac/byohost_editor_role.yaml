@@ -1,8 +1,8 @@
-# Permissions of a host agent in its own namespace. ByoAdmission binds this
-# ClusterRole to each host (byoh:host:<namespace>:<hostname>) with a
-# RoleBinding in its namespace. An agent creates the ByoHost of its host, and
-# then writes only its status. The ByoHost webhook limits each agent to its
-# own ByoHost.
+# Permissions of a host agent in its own namespace. ByoAdmission creates the
+# ByoHost when approving the initial CSR and binds this ClusterRole to each
+# host (byoh:host:<namespace>:<hostname>) with a RoleBinding in its namespace.
+# An agent reads its ByoHost and writes only its status. The ByoHost webhook
+# limits each agent to its own ByoHost.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -13,7 +13,6 @@ rules:
   resources:
   - byohosts
   verbs:
-  - create
   - get
   - list
   - watch

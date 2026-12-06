@@ -122,6 +122,13 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 			Eventually(func() bool {
 				return apierrors.IsNotFound(byoAdmissionReconciler.Client.Get(ctx, rbKey, &rbacv1.RoleBinding{}))
 			}).Should(BeTrue())
+
+			hostKey := types.NamespacedName{Namespace: hostNamespace, Name: hostName}
+			deleteErr = k8sClientUncached.Delete(ctx, &infrastructurev1beta1.ByoHost{ObjectMeta: v1.ObjectMeta{Name: hostKey.Name, Namespace: hostKey.Namespace}})
+			Expect(client.IgnoreNotFound(deleteErr)).To(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(byoAdmissionReconciler.Client.Get(ctx, hostKey, &infrastructurev1beta1.ByoHost{}))
+			}).Should(BeTrue())
 		})
 
 		// The bootstrap token of bootstrapUser, which the BootstrapKubeconfig
@@ -156,9 +163,37 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		Expect(err).To(BeNil())
 	})
 
-	It("should approve the CSR of a host that registers with a bootstrap token", func() {
+	It("should approve the CSR of a host that registers with a bootstrap token and create its ByoHost", func() {
 		csr := reconcileCSR(hostCSR())
 		Expect(csr.Status.Conditions).To(ConsistOf(approved))
+
+		k8sClientUncached, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		byoHost := &infrastructurev1beta1.ByoHost{}
+		Expect(k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: hostName}, byoHost)).To(Succeed())
+		Expect(byoHost.Spec).To(Equal(infrastructurev1beta1.ByoHostSpec{}))
+	})
+
+	It("should approve the bootstrap CSR when the ByoHost already exists and preserve it", func() {
+		k8sClientUncached, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		existing := &infrastructurev1beta1.ByoHost{
+			ObjectMeta: v1.ObjectMeta{
+				Name:      hostName,
+				Namespace: hostNamespace,
+				Labels:    map[string]string{"role": "worker"},
+			},
+		}
+		Expect(k8sClientUncached.Create(ctx, existing)).To(Succeed())
+		WaitForObjectsToBePopulatedInCache(existing)
+
+		csr := reconcileCSR(hostCSR())
+		Expect(csr.Status.Conditions).To(ConsistOf(approved))
+
+		updated := &infrastructurev1beta1.ByoHost{}
+		Expect(k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: hostName}, updated)).To(Succeed())
+		Expect(updated.UID).To(Equal(existing.UID))
+		Expect(updated.Labels).To(Equal(map[string]string{"role": "worker"}))
 	})
 
 	It("should approve the CSR with the key usages that the kubelet requests", func() {
@@ -172,11 +207,33 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		Expect(csr.Status.Conditions).To(ConsistOf(approved))
 	})
 
-	It("should approve the CSR of a host that renews its certificate with the certificate itself", func() {
+	It("should approve the CSR of a host that renews its certificate when its ByoHost exists", func() {
+		k8sClientUncached, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		byoHost := &infrastructurev1beta1.ByoHost{ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: hostNamespace}}
+		Expect(k8sClientUncached.Create(ctx, byoHost)).To(Succeed())
+		WaitForObjectsToBePopulatedInCache(byoHost)
+
 		csr := reconcileCSR(builder.CertificateSigningRequest(renewalCSRName, hostUser, infrastructurev1beta1.HostsGroup, 2048).
 			WithRequester(hostUser, hostGroups...).
 			WithUsages(certv1.UsageDigitalSignature, certv1.UsageClientAuth))
 		Expect(csr.Status.Conditions).To(ConsistOf(approved))
+	})
+
+	It("should deny the renewal CSR of a host when its ByoHost does not exist", func() {
+		csr := reconcileCSR(builder.CertificateSigningRequest(renewalCSRName, hostUser, infrastructurev1beta1.HostsGroup, 2048).
+			WithRequester(hostUser, hostGroups...).
+			WithUsages(certv1.UsageDigitalSignature, certv1.UsageClientAuth))
+		Expect(csr.Status.Conditions).To(HaveLen(1))
+		Expect(csr.Status.Conditions[0].Type).To(Equal(certv1.CertificateDenied))
+		Expect(csr.Status.Conditions[0].Status).To(Equal(corev1.ConditionTrue))
+		Expect(csr.Status.Conditions[0].Reason).To(Equal("ByohCSRInvalid"))
+		Expect(csr.Status.Conditions[0].Message).To(ContainSubstring("ByoHost " + hostNamespace + "/" + hostName + " not found"))
+
+		k8sClientUncached, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: hostName}, &infrastructurev1beta1.ByoHost{}))).To(BeTrue())
+		Expect(apierrors.IsNotFound(k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: "byohost-editor-" + hostName}, &rbacv1.RoleBinding{}))).To(BeTrue())
 	})
 
 	DescribeTable("should deny the CSR that is not one of a host",
@@ -602,13 +659,15 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 			hostClient, err := client.New(hostCfg, client.Options{Scheme: scheme.Scheme})
 			Expect(err).NotTo(HaveOccurred())
 
-			ownByoHost := &infrastructurev1beta1.ByoHost{ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: hostNamespace}}
-			Expect(hostClient.Create(ctx, ownByoHost)).To(Succeed())
-			DeferCleanup(func() {
-				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, ownByoHost))).To(Succeed())
-			})
+			// ByoAdmission created the ByoHost during bootstrap CSR approval.
+			// The host must not be allowed to create ByoHosts, even in its own
+			// namespace, and can read and update status on its ByoHost.
+			Expect(apierrors.IsForbidden(hostClient.Create(ctx, &infrastructurev1beta1.ByoHost{
+				ObjectMeta: v1.ObjectMeta{Name: "another-host", Namespace: hostNamespace},
+			}))).To(BeTrue())
 
-			Expect(hostClient.Get(ctx, client.ObjectKeyFromObject(ownByoHost), &infrastructurev1beta1.ByoHost{})).To(Succeed())
+			ownByoHost := &infrastructurev1beta1.ByoHost{}
+			Expect(hostClient.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: hostName}, ownByoHost)).To(Succeed())
 			Expect(hostClient.List(ctx, &infrastructurev1beta1.ByoHostList{}, client.InNamespace(hostNamespace))).To(Succeed())
 			ownByoHost.Status.HostInfo.Architecture = "amd64"
 			Expect(hostClient.Status().Update(ctx, ownByoHost)).To(Succeed())
@@ -646,15 +705,20 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 			}))).To(BeTrue())
 		})
 
-		It("should not create a RoleBinding when denying a CSR", func() {
+		It("should not create a RoleBinding or ByoHost when denying a CSR", func() {
 			csr := reconcileCSR(hostCSR().WithRequester("system:bootstrap:ABC/../x", bootstrapGroups...))
 			Expect(csr.Status.Conditions).To(HaveLen(1))
 			Expect(csr.Status.Conditions[0].Type).To(Equal(certv1.CertificateDenied))
 
 			Expect(apierrors.IsNotFound(k8sClientUncached.Get(ctx, rbKey, &rbacv1.RoleBinding{}))).To(BeTrue())
+			Expect(apierrors.IsNotFound(k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: hostName}, &infrastructurev1beta1.ByoHost{}))).To(BeTrue())
 		})
 
 		It("should keep an existing matching RoleBinding owned by the host's ByoHost without modifying it", func() {
+			byoHost := &infrastructurev1beta1.ByoHost{ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: hostNamespace}}
+			Expect(k8sClientUncached.Create(ctx, byoHost)).To(Succeed())
+			WaitForObjectsToBePopulatedInCache(byoHost)
+
 			existing := &rbacv1.RoleBinding{
 				ObjectMeta: v1.ObjectMeta{
 					Name:      rbKey.Name,

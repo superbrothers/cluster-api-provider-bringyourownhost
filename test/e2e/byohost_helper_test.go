@@ -17,11 +17,14 @@ import (
 	"github.com/docker/docker/client"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	infrastructurev1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
+	v1beta1patch "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"
 )
 
-// byoHostRole is the role of a BYO host. The agent labels the ByoHost with
-// role=<role>, and the cluster templates select the hosts of the control plane
-// and of the workers by the label.
+// byoHostRole is the role of a BYO host. The test labels the ByoHost with
+// role=<role> once ByoAdmission creates it, and the cluster templates select
+// the hosts of the control plane and of the workers by the label.
 type byoHostRole string
 
 const (
@@ -89,6 +92,9 @@ func (h *byoHosts) Start(ctx context.Context, namespace string, hosts []byoHost)
 	for _, host := range hosts {
 		h.startHost(ctx, namespace, host)
 	}
+	for _, host := range hosts {
+		labelByoHost(ctx, namespace, host)
+	}
 
 	// Pass all the control plane hosts: the load balancer sends the requests
 	// only to the hosts whose API servers are healthy.
@@ -113,7 +119,6 @@ func (h *byoHosts) startHost(ctx context.Context, namespace string, host byoHost
 			"--bootstrap-kubeconfig": "/bootstrap.conf",
 			"--namespace":            namespace,
 			"--v":                    "1",
-			"--label":                "role=" + string(host.Role),
 		},
 		BootstrapKubeconfigData: generateBootstrapKubeconfig(ctx, bootstrapClusterProxy, clusterConName, namespace, host.Name),
 	}
@@ -130,6 +135,28 @@ func (h *byoHosts) startHost(ctx context.Context, namespace string, host byoHost
 	if f := WriteDockerLog(output, logFile); f != nil {
 		h.files = append(h.files, f)
 	}
+}
+
+// labelByoHost waits for ByoAdmission to create the ByoHost for host and sets
+// its role label as an administrator does.
+func labelByoHost(ctx context.Context, namespace string, host byoHost) {
+	mgmtClient := bootstrapClusterProxy.GetClient()
+	key := k8stypes.NamespacedName{Namespace: namespace, Name: host.Name}
+	Eventually(func() error {
+		byoHost := &infrastructurev1beta1.ByoHost{}
+		if err := mgmtClient.Get(ctx, key, byoHost); err != nil {
+			return err
+		}
+		patchHelper, err := v1beta1patch.NewHelper(byoHost, mgmtClient)
+		if err != nil {
+			return err
+		}
+		if byoHost.Labels == nil {
+			byoHost.Labels = map[string]string{}
+		}
+		byoHost.Labels["role"] = string(host.Role)
+		return patchHelper.Patch(ctx, byoHost)
+	}, "2m", "1s").Should(Succeed(), "failed to label ByoHost %s", key)
 }
 
 // LogFiles returns the files of the logs of the agents. It returns nil if

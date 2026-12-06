@@ -15,8 +15,6 @@ import (
 	"github.com/pkg/errors"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/agent/version"
 	infrastructurev1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	klog "k8s.io/klog/v2"
 	v1beta1patch "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"
@@ -39,37 +37,18 @@ type HostRegistrar struct {
 	ByoHostInfo HostInfo
 }
 
-// Register is called on agent startup
-// This function registers the byohost as available capacity in the management cluster
-// If the CR is already present, we consider this to be a restart / reboot of the agent process
-func (hr *HostRegistrar) Register(hostName, namespace string, hostLabels map[string]string) error {
+// Register is called on agent startup.
+// It fetches the existing ByoHost (created by ByoAdmission when approving the
+// initial CSR, or by an administrator when manual CSR approval is enabled) and
+// updates its status with the host's network, platform, and agent details.
+func (hr *HostRegistrar) Register(hostName, namespace string) error {
 	klog.Info("Registering ByoHost")
 	ctx := context.TODO()
 	byoHost := &infrastructurev1beta1.ByoHost{}
 	err := hr.K8sClient.Get(ctx, types.NamespacedName{Name: hostName, Namespace: namespace}, byoHost)
 	if err != nil {
-		if !apierrors.IsNotFound(err) {
-			klog.Errorf("error getting host %s in namespace %s, err=%v", hostName, namespace, err)
-			return err
-		}
-		byoHost = &infrastructurev1beta1.ByoHost{
-			TypeMeta: metav1.TypeMeta{
-				Kind:       "ByoHost",
-				APIVersion: "infrastructure.cluster.x-k8s.io/v1beta1",
-			},
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      hostName,
-				Namespace: namespace,
-				Labels:    hostLabels,
-			},
-			Spec:   infrastructurev1beta1.ByoHostSpec{},
-			Status: infrastructurev1beta1.ByoHostStatus{},
-		}
-		err = hr.K8sClient.Create(ctx, byoHost)
-		if err != nil {
-			klog.Errorf("error creating host %s in namespace %s, err=%v", hostName, namespace, err)
-			return err
-		}
+		klog.Errorf("error getting host %s in namespace %s, err=%v", hostName, namespace, err)
+		return err
 	}
 
 	// run it at startup or reboot

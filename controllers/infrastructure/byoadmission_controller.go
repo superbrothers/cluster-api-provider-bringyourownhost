@@ -67,8 +67,7 @@ type ByoAdmissionReconciler struct {
 	// ClientSet reads and approves the CSRs, and reads, marks and deletes the
 	// Secrets of the bootstrap tokens, from the API server.
 	ClientSet clientset.Interface
-	// Client reads the ByoHosts, to delete the bootstrap token of a host once
-	// the host has registered.
+	// Client reads and creates ByoHosts and manages per-host RoleBindings.
 	Client client.Client
 }
 
@@ -76,7 +75,7 @@ type ByoAdmissionReconciler struct {
 //+kubebuilder:rbac:groups=certificates.k8s.io,resources=certificatesigningrequests/approval,verbs=update
 //+kubebuilder:rbac:groups=certificates.k8s.io,resources=signers,resourceNames=kubernetes.io/kube-apiserver-client,verbs=approve
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;update;delete
-//+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=byohosts,verbs=get;list;watch
+//+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=byohosts,verbs=get;list;watch;create
 //+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch
 
 // Reconcile approves the CSRs of the agents, and denies the other CSRs that
@@ -140,6 +139,16 @@ func (r *ByoAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if err != nil {
 			return reconcile.Result{}, err
 		}
+		if isBootstrapTokenOfBYOH(csr.Spec.Username, csr.Spec.Groups) {
+			// Create the ByoHost during initial registration (or re-registration
+			// after clusterctl move) so that hosts do not need permission to
+			// create ByoHosts. Creating it after the RoleBinding lets
+			// ByoHostReconciler adopt the RoleBinding right away.
+			err = r.ensureByoHost(ctx, namespace, hostName)
+			if err != nil {
+				return reconcile.Result{}, err
+			}
+		}
 	}
 	csr.Status.Conditions = append(csr.Status.Conditions, condition)
 
@@ -158,17 +167,54 @@ func (r *ByoAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 // the CSR is not one that an agent creates to register its host or renew its
 // certificate, or an error to try again. When the CSR is requested with a
 // bootstrap token of BYOH, it checks that the token is bound to the host and
-// marks it used for the CSR.
+// marks it used for the CSR. When the CSR is a renewal requested by a host, it
+// checks that the ByoHost of the host still exists.
 func (r *ByoAdmissionReconciler) checkHostCSR(ctx context.Context, csr *certv1.CertificateSigningRequest) (namespace, hostName string, invalid, err error) {
 	namespace, hostName, invalid = validateHostCSR(csr)
 	if invalid != nil {
 		return "", "", invalid, nil
 	}
 	if !isBootstrapTokenOfBYOH(csr.Spec.Username, csr.Spec.Groups) {
-		return namespace, hostName, nil, nil
+		invalid, err = r.checkByoHostExists(ctx, namespace, hostName)
+		return namespace, hostName, invalid, err
 	}
 	invalid, err = r.useBootstrapToken(ctx, csr, namespace, hostName)
 	return namespace, hostName, invalid, err
+}
+
+// checkByoHostExists checks that the ByoHost of the host exists and is not
+// being deleted, so that a retired or isolated host whose ByoHost has been
+// deleted cannot renew its certificate.
+func (r *ByoAdmissionReconciler) checkByoHostExists(ctx context.Context, namespace, hostName string) (invalid, err error) {
+	byoHost := &infrav1.ByoHost{}
+	key := types.NamespacedName{Namespace: namespace, Name: hostName}
+	if err := r.Client.Get(ctx, key, byoHost); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("ByoHost %s not found", key), nil
+		}
+		return nil, fmt.Errorf("failed to get ByoHost %s: %w", key, err)
+	}
+	if !byoHost.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("ByoHost %s is being deleted", key), nil
+	}
+	return nil, nil
+}
+
+// ensureByoHost creates an empty ByoHost for the host if it does not already
+// exist. AlreadyExists is ignored so that re-registering a host (for example
+// after clusterctl move or certificate expiration) preserves the existing
+// ByoHost.
+func (r *ByoAdmissionReconciler) ensureByoHost(ctx context.Context, namespace, hostName string) error {
+	byoHost := &infrav1.ByoHost{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      hostName,
+			Namespace: namespace,
+		},
+	}
+	if err := r.Client.Create(ctx, byoHost); err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("failed to create ByoHost %s/%s: %w", namespace, hostName, err)
+	}
+	return nil
 }
 
 // reconcileHostEditorRoleBinding ensures a RoleBinding in the host's namespace
@@ -348,10 +394,10 @@ func (r *ByoAdmissionReconciler) getBootstrapTokenSecret(ctx context.Context, us
 // exists, so that nobody can use the token any more.
 //
 // The agent watches the CSR with the token until it gets the certificate, so
-// the token is not deleted when the CSR is approved. Then the agent creates the
-// ByoHost with its certificate. When the host registers again, the ByoHost
-// exists already, and the token is deleted when the certificate is issued; the
-// agent gets the certificate from the watch that it has opened before.
+// the token is not deleted when the CSR is approved. Because ByoAdmission
+// creates the ByoHost before approving the CSR, the token is deleted as soon
+// as the certificate is issued; the agent gets the certificate from the watch
+// that it has opened before.
 func (r *ByoAdmissionReconciler) deleteUsedBootstrapToken(ctx context.Context, csr *certv1.CertificateSigningRequest) error {
 	logger := log.FromContext(ctx)
 	if len(csr.Status.Certificate) == 0 {

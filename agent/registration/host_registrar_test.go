@@ -37,6 +37,20 @@ var _ = Describe("Host Registrar Tests", func() {
 	})
 
 	Context("When a ByoHost exists and registration is done", func() {
+		It("Should register the existing byohost and update its status", func() {
+			Expect(hr.Register(byoHost.Name, byoHost.Namespace)).To(Succeed())
+
+			updated := &infrastructurev1beta1.ByoHost{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(byoHost), updated)).To(Succeed())
+			Expect(updated.Status.AgentInfo).NotTo(BeNil())
+			Expect(updated.Status.HostInfo.Architecture).To(Equal(runtime.GOARCH))
+		})
+
+		It("Should return NotFound when the byohost does not exist", func() {
+			err := hr.Register("non-existent-host", defaultNamespace)
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected NotFound, got %v", err)
+		})
+
 		It("Should update the host details on the byohost successfully", func() {
 			Expect(hr.UpdateHost(ctx, byoHost)).ToNot(HaveOccurred())
 		})
