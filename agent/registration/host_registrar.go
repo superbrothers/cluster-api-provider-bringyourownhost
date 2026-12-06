@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"regexp"
 	"runtime"
 	"strings"
 
@@ -149,34 +148,96 @@ func (hr *HostRegistrar) GetNetworkStatus() []infrastructurev1beta1.NetworkStatu
 
 // getHostInfo gets the host platform details.
 func (hr *HostRegistrar) getHostInfo() (infrastructurev1beta1.HostInfo, error) {
-	hostInfo := infrastructurev1beta1.HostInfo{}
-
-	hostInfo.Architecture = runtime.GOARCH
-	hostInfo.OperatingSystem = runtime.GOOS
-
-	if distribution, err := getOperatingSystem(os.ReadFile); err != nil {
-		return hostInfo, errors.Wrap(err, "failed to get host operating system image")
-	} else {
-		hostInfo.OSImage = distribution
+	hostInfo := infrastructurev1beta1.HostInfo{
+		Architecture:    runtime.GOARCH,
+		OperatingSystem: runtime.GOOS,
 	}
+
+	osRel, err := getOSRelease(os.ReadFile)
+	if err != nil {
+		return hostInfo, errors.Wrap(err, "failed to get host operating system information")
+	}
+	hostInfo.OSImage = osRel.prettyName
+	hostInfo.OSID = osRel.id
+	hostInfo.OSVersionID = osRel.versionID
 	return hostInfo, nil
 }
 
-// getOperatingSystem gets the name of the current operating system image.
-func getOperatingSystem(f func(string) ([]byte, error)) (string, error) {
-	rex := regexp.MustCompile("(PRETTY_NAME)=(.*)")
+const unknownOSImage = "Unknown"
 
-	bytes, err := f("/etc/os-release")
+type osRelease struct {
+	prettyName string
+	id         string
+	versionID  string
+}
+
+// getOSRelease reads PRETTY_NAME, ID, and VERSION_ID from /etc/os-release,
+// falling back to /usr/lib/os-release.
+func getOSRelease(readFile func(string) ([]byte, error)) (osRelease, error) {
+	data, err := readFile("/etc/os-release")
 	if err != nil && os.IsNotExist(err) {
 		// /usr/lib/os-release in stateless systems like Clear Linux
-		bytes, err = f("/usr/lib/os-release")
+		data, err = readFile("/usr/lib/os-release")
 	}
 	if err != nil {
-		return "", fmt.Errorf("error opening file : %v", err)
+		return osRelease{}, fmt.Errorf("error opening file: %w", err)
 	}
-	line := rex.FindAllStringSubmatch(string(bytes), -1)
-	if len(line) > 0 {
-		return strings.Trim(line[0][2], "\""), nil
+	return parseOSRelease(data), nil
+}
+
+// parseOSRelease parses key=value pairs according to the os-release specification.
+func parseOSRelease(data []byte) osRelease {
+	var info osRelease
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		val = unquoteOSReleaseValue(val)
+		switch key {
+		case "PRETTY_NAME":
+			info.prettyName = val
+		case "ID":
+			info.id = val
+		case "VERSION_ID":
+			info.versionID = val
+		}
 	}
-	return "Unknown", nil
+	if info.prettyName == "" {
+		info.prettyName = unknownOSImage
+	}
+	return info
+}
+
+// unquoteOSReleaseValue strips surrounding single or double quotes from an
+// os-release value and unescapes backslash-escaped characters in double-quoted
+// values.
+func unquoteOSReleaseValue(val string) string {
+	if inner, ok := strings.CutPrefix(val, `"`); ok {
+		if inner, ok = strings.CutSuffix(inner, `"`); ok {
+			return unescapeDoubleQuoted(inner)
+		}
+	}
+	if inner, ok := strings.CutPrefix(val, `'`); ok {
+		if inner, ok = strings.CutSuffix(inner, `'`); ok {
+			return inner
+		}
+	}
+	return val
+}
+
+func unescapeDoubleQuoted(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }

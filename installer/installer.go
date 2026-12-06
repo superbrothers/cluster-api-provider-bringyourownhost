@@ -116,11 +116,15 @@ func (o *Options) validate() error {
 	return nil
 }
 
-// osInstaller associates the OS images with the installer for them.
+// osInstaller associates an OS distribution, its supported versions, and its
+// supported architectures with the installer for them.
 type osInstaller struct {
-	// osImage matches the PRETTY_NAME of /etc/os-release that the host agent
-	// reports, such as "Ubuntu 26.04.1 LTS".
-	osImage *regexp.Regexp
+	// osID is the ID of /etc/os-release that the host agent reports, such as
+	// "ubuntu".
+	osID string
+	// osVersionIDs are the VERSION_ID values of /etc/os-release that the
+	// installer supports, such as "24.04" and "26.04".
+	osVersionIDs map[string]bool
 	// archs are the architectures that the host agent reports with runtime.GOARCH.
 	archs map[string]bool
 	new   func(*algo.Input) (K8sInstaller, error)
@@ -130,30 +134,23 @@ func newUbuntuInstaller(input *algo.Input) (K8sInstaller, error) {
 	return algo.NewUbuntuInstaller(input)
 }
 
-// ubuntuArchs are the architectures of Ubuntu that the installer supports.
-var ubuntuArchs = map[string]bool{"amd64": true, "arm64": true}
-
 // osInstallers are the OSes that the installer supports.
 var osInstallers = []osInstaller{
 	{
-		osImage: regexp.MustCompile(`^Ubuntu 24\.04(\.\d+)? LTS$`),
-		archs:   ubuntuArchs,
-		new:     newUbuntuInstaller,
-	},
-	{
-		osImage: regexp.MustCompile(`^Ubuntu 26\.04(\.\d+)? LTS$`),
-		archs:   ubuntuArchs,
-		new:     newUbuntuInstaller,
+		osID:         "ubuntu",
+		osVersionIDs: map[string]bool{"24.04": true, "26.04": true},
+		archs:        map[string]bool{"amd64": true, "arm64": true},
+		new:          newUbuntuInstaller,
 	},
 }
 
 // NewInstaller returns the installer for the OS and the architecture of the
 // host, which installs the given version of Kubernetes with the options. opts
 // can be nil to use the defaults.
-func NewInstaller(osImage, arch, version string, opts *Options) (K8sInstaller, error) {
+func NewInstaller(osID, osVersionID, arch, version string, opts *Options) (K8sInstaller, error) {
 	var found *osInstaller
 	for i := range osInstallers {
-		if osInstallers[i].osImage.MatchString(osImage) && osInstallers[i].archs[arch] {
+		if osInstallers[i].osID == osID && osInstallers[i].osVersionIDs[osVersionID] && osInstallers[i].archs[arch] {
 			found = &osInstallers[i]
 			break
 		}

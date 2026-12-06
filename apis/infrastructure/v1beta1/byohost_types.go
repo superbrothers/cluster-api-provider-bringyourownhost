@@ -89,16 +89,30 @@ type LastReset struct {
 }
 
 // HostInfo is the platform of a host, which the host agent reports. The
-// fields are named after those of the NodeSystemInfo of a Node.
+// OperatingSystem, OSImage, and Architecture fields are named after those of
+// the NodeSystemInfo of a Node.
 type HostInfo struct {
 	// OperatingSystem is the operating system of the host, such as linux.
+	// +optional
 	OperatingSystem string `json:"operatingSystem,omitempty"`
 
 	// OSImage is the distribution of the host, from PRETTY_NAME of
 	// /etc/os-release, such as Ubuntu 26.04 LTS.
+	// +optional
 	OSImage string `json:"osImage,omitempty"`
 
+	// OSID is the identifier of the operating system distribution, from ID of
+	// /etc/os-release, such as ubuntu.
+	// +optional
+	OSID string `json:"osID,omitempty"`
+
+	// OSVersionID is the version identifier of the operating system
+	// distribution, from VERSION_ID of /etc/os-release, such as 26.04.
+	// +optional
+	OSVersionID string `json:"osVersionID,omitempty"`
+
 	// Architecture is the architecture of the host, such as amd64.
+	// +optional
 	Architecture string `json:"architecture,omitempty"`
 }
 

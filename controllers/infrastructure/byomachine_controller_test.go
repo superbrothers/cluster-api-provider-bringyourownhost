@@ -356,7 +356,9 @@ var _ = Describe("Controllers/ByomachineController", func() {
 					Expect(err).ShouldNot(HaveOccurred())
 					byoHost.Status.HostInfo = infrastructurev1beta1.HostInfo{
 						OperatingSystem: "linux",
-						OSImage:         "Ubuntu 20.04.4 LTS",
+						OSImage:         "Ubuntu 26.04.1 LTS",
+						OSID:            "ubuntu",
+						OSVersionID:     "26.04",
 						Architecture:    "arm64",
 					}
 					Expect(ph.Patch(ctx, byoHost, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
@@ -364,7 +366,9 @@ var _ = Describe("Controllers/ByomachineController", func() {
 					WaitForObjectToBeUpdatedInCache(byoHost, func(object client.Object) bool {
 						return object.(*infrastructurev1beta1.ByoHost).Status.HostInfo == infrastructurev1beta1.HostInfo{
 							OperatingSystem: "linux",
-							OSImage:         "Ubuntu 20.04.4 LTS",
+							OSImage:         "Ubuntu 26.04.1 LTS",
+							OSID:            "ubuntu",
+							OSVersionID:     "26.04",
 							Architecture:    "arm64",
 						}
 					})

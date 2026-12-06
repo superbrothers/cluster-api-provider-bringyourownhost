@@ -181,10 +181,20 @@ spec:
                     operatingSystem:
                       description: OperatingSystem is the operating system of the host, such as linux.
                       type: string
+                    osID:
+                      description: |-
+                        OSID is the identifier of the operating system distribution, from ID of
+                        /etc/os-release, such as ubuntu.
+                      type: string
                     osImage:
                       description: |-
                         OSImage is the distribution of the host, from PRETTY_NAME of
                         /etc/os-release, such as Ubuntu 26.04 LTS.
+                      type: string
+                    osVersionID:
+                      description: |-
+                        OSVersionID is the version identifier of the operating system
+                        distribution, from VERSION_ID of /etc/os-release, such as 26.04.
                       type: string
                   type: object
                 ready:
