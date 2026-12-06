@@ -527,10 +527,10 @@ var _ = Describe("Controllers/K8sInstallerConfigController", func() {
 		It("should not return reconcile request if ByoMachine InstallerRef doesn't refer to K8sInstallerConfitTemplate", func() {
 			ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
 			Expect(err).ShouldNot(HaveOccurred())
-			byoMachine.Spec.InstallerRef = &corev1.ObjectReference{
-				Kind:      "RandomInstallerTemplate",
-				Name:      k8sinstallerConfig.Name,
-				Namespace: k8sinstallerConfig.Namespace,
+			byoMachine.Spec.InstallerRef = &infrav1.InstallerReference{
+				APIVersion: infrav1.GroupVersion.String(),
+				Kind:       "RandomInstallerTemplate",
+				Name:       k8sinstallerConfig.Name,
 			}
 			Expect(ph.Patch(ctx, byoMachine, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
 			WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
@@ -544,11 +544,10 @@ var _ = Describe("Controllers/K8sInstallerConfigController", func() {
 		It("should return reconcile request if ByoMachine refer to K8sInstallerConfigTemplate installer", func() {
 			ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
 			Expect(err).ShouldNot(HaveOccurred())
-			byoMachine.Spec.InstallerRef = &corev1.ObjectReference{
+			byoMachine.Spec.InstallerRef = &infrav1.InstallerReference{
+				APIVersion: infrav1.GroupVersion.String(),
 				Kind:       "K8sInstallerConfigTemplate",
 				Name:       k8sinstallerConfigTemplate.Name,
-				Namespace:  k8sinstallerConfigTemplate.Namespace,
-				APIVersion: infrav1.GroupVersion.String(),
 			}
 			Expect(ph.Patch(ctx, byoMachine, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
 			WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {

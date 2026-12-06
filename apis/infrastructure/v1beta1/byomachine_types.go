@@ -4,8 +4,8 @@
 package v1beta1
 
 import (
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
 )
 
@@ -23,10 +23,36 @@ type ByoMachineSpec struct {
 
 	ProviderID string `json:"providerID,omitempty"`
 
-	// InstallerRef is an optional reference to a installer-specific resource that holds
-	// the details of InstallationSecret to be used to install the Kubernetes components.
+	// InstallerRef is an optional reference to an installer config template in
+	// the namespace of the ByoMachine that holds the details of
+	// InstallationSecret to be used to install the Kubernetes components.
 	// +optional
-	InstallerRef *corev1.ObjectReference `json:"installerRef,omitempty"`
+	InstallerRef *InstallerReference `json:"installerRef,omitempty"`
+}
+
+// InstallerReference refers to an installer config template in the namespace
+// of the ByoMachine.
+type InstallerReference struct {
+	// APIVersion is the API version of the referent.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	APIVersion string `json:"apiVersion"`
+
+	// Kind is the kind of the referent.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Kind string `json:"kind"`
+
+	// Name is the name of the referent in the namespace of the ByoMachine.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+}
+
+// GroupVersionKind returns the GroupVersionKind of the referent.
+func (r *InstallerReference) GroupVersionKind() schema.GroupVersionKind {
+	return schema.FromAPIVersionAndKind(r.APIVersion, r.Kind)
 }
 
 // NetworkStatus provides information about one of a VM's networks.

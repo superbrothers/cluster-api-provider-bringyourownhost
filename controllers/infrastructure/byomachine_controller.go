@@ -92,7 +92,8 @@ type ByoMachineReconciler struct {
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=byomachines/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=byomachines/finalizers,verbs=update
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=byohosts,verbs=get;list;watch;patch
-// +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=*,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=k8sinstallerconfigtemplates,verbs=get;list;watch
+// +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=k8sinstallerconfigs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters;machines,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machines;machines/status,verbs=get;list;watch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
@@ -330,6 +331,11 @@ func (r *ByoMachineReconciler) reconcileNormal(ctx context.Context, machineScope
 	controllerutil.AddFinalizer(machineScope.ByoMachine, infrav1.MachineFinalizer)
 
 	if machineScope.ByoMachine.Spec.InstallerRef != nil {
+		if err := validateInstallerRef(machineScope.ByoMachine); err != nil {
+			logger.Error(err, "invalid installerRef")
+			r.Recorder.Eventf(machineScope.ByoMachine, nil, corev1.EventTypeWarning, "InvalidInstallerRef", "ValidateInstallerRef", "%s", err.Error())
+			return ctrl.Result{}, err
+		}
 		if err := r.createInstallerConfig(ctx, machineScope); err != nil {
 			logger.Error(err, "create installer config failed")
 			return ctrl.Result{}, err
@@ -538,15 +544,15 @@ func (r *ByoMachineReconciler) setInstallationSecretForByoHost(ctx context.Conte
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	secret, found, err := unstructured.NestedFieldNoCopy(installerConfig.Object, "status", "installationSecret")
+	secret, found, err := unstructured.NestedMap(installerConfig.Object, "status", "installationSecret")
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if !found {
+	if !found || secret == nil {
 		return ctrl.Result{}, fmt.Errorf("installation secret not set on ready installerconfig %s %s", installerConfig.GetKind(), installerConfig.GetName())
 	}
 	secretRef := &corev1.ObjectReference{}
-	if err = runtime.DefaultUnstructuredConverter.FromUnstructured(secret.(map[string]interface{}), secretRef); err != nil {
+	if err = runtime.DefaultUnstructuredConverter.FromUnstructured(secret, secretRef); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to convert unstructured field, %s", err.Error())
 	}
 	// Grant the host read access to the installation Secret before exposing it
@@ -792,7 +798,34 @@ func ByoHostToByoMachine(_ context.Context, o client.Object) []reconcile.Request
 	}
 }
 
+// allowedInstallerTemplateGVK is the only GroupVersionKind accepted in
+// ByoMachine.spec.installerRef.
+var allowedInstallerTemplateGVK = infrav1.GroupVersion.WithKind("K8sInstallerConfigTemplate")
+
+// validateInstallerRef ensures that ByoMachine.spec.installerRef points to a
+// K8sInstallerConfigTemplate with a non-empty name.
+func validateInstallerRef(byoMachine *infrav1.ByoMachine) error {
+	ref := byoMachine.Spec.InstallerRef
+	if ref == nil {
+		return nil
+	}
+	if ref.GroupVersionKind() != allowedInstallerTemplateGVK {
+		return reconcile.TerminalError(fmt.Errorf(
+			"installerRef %s is not allowed; only %s is supported",
+			ref.GroupVersionKind(),
+			allowedInstallerTemplateGVK,
+		))
+	}
+	if ref.Name == "" {
+		return reconcile.TerminalError(errors.New("installerRef name must not be empty"))
+	}
+	return nil
+}
+
 func (r *ByoMachineReconciler) getInstallerConfig(ctx context.Context, byoMachine *infrav1.ByoMachine) (*unstructured.Unstructured, error) {
+	if err := validateInstallerRef(byoMachine); err != nil {
+		return nil, err
+	}
 	installerConfig := &unstructured.Unstructured{}
 	gvk := byoMachine.Spec.InstallerRef.GroupVersionKind()
 	gvk.Kind = strings.ReplaceAll(gvk.Kind, "Template", "")
@@ -818,7 +851,7 @@ func (r *ByoMachineReconciler) createInstallerConfig(ctx context.Context, machin
 		template := &unstructured.Unstructured{}
 		template.SetGroupVersionKind(machineScope.ByoMachine.Spec.InstallerRef.GroupVersionKind())
 		installerTemplateName := client.ObjectKey{
-			Namespace: machineScope.ByoMachine.Spec.InstallerRef.Namespace,
+			Namespace: machineScope.ByoMachine.Namespace,
 			Name:      machineScope.ByoMachine.Spec.InstallerRef.Name,
 		}
 		if err = r.Client.Get(ctx, installerTemplateName, template); err != nil {
@@ -828,9 +861,15 @@ func (r *ByoMachineReconciler) createInstallerConfig(ctx context.Context, machin
 		installerAnnotations := map[string]string{
 			infrav1.K8sVersionAnnotation: strings.Split(machineScope.Machine.Spec.Version, "+")[0],
 		}
+		installerRef := machineScope.ByoMachine.Spec.InstallerRef
 		installerConfig, err = external.GenerateTemplate(&external.GenerateTemplateInput{
-			Template:    template,
-			TemplateRef: machineScope.ByoMachine.Spec.InstallerRef,
+			Template: template,
+			TemplateRef: &corev1.ObjectReference{
+				APIVersion: installerRef.APIVersion,
+				Kind:       installerRef.Kind,
+				Namespace:  machineScope.ByoMachine.Namespace,
+				Name:       installerRef.Name,
+			},
 			Namespace:   machineScope.ByoMachine.Namespace,
 			Annotations: installerAnnotations,
 			ClusterName: machineScope.Cluster.Name,
