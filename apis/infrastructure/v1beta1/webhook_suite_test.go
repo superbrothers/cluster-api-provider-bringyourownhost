@@ -21,6 +21,8 @@ import (
 	byohv1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
 
 	admissionv1beta1 "k8s.io/api/admission/v1beta1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/kubectl/pkg/scheme"
 
@@ -119,6 +121,24 @@ var _ = BeforeSuite(func() {
 			continue
 		}
 	}
+	// In production, ByoAdmission grants each host byoh-byohost-editor-role only
+	// in its own namespace with a RoleBinding. Bind byohost-editor-role to
+	// byoh:hosts cluster-wide in this test suite so cross-namespace and
+	// invalid-user requests reach the ByoHost webhook and exercise its
+	// defense-in-depth checks while still testing byohost-editor-role's verbs.
+	Expect(k8sClient.Create(ctx, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-byohost-editor-clusterrole-binding"},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: rbacv1.GroupName,
+			Kind:     "ClusterRole",
+			Name:     "byohost-editor-role",
+		},
+		Subjects: []rbacv1.Subject{{
+			APIGroup: rbacv1.GroupName,
+			Kind:     rbacv1.GroupKind,
+			Name:     byohv1beta1.HostsGroup,
+		}},
+	})).To(Succeed())
 	// start webhook server using Manager
 	webhookInstallOptions := &testEnv.WebhookInstallOptions
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{

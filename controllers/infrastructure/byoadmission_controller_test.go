@@ -10,7 +10,10 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -18,12 +21,17 @@ import (
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/test/builder"
 	certv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -101,6 +109,21 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 	BeforeEach(func() {
 		ctx = context.Background()
 
+		k8sClientUncached, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		ns := &corev1.Namespace{ObjectMeta: v1.ObjectMeta{Name: hostNamespace}}
+		if err = k8sClientUncached.Create(ctx, ns); err != nil {
+			Expect(apierrors.IsAlreadyExists(err)).To(BeTrue(), "%v", err)
+		}
+		DeferCleanup(func() {
+			rbKey := types.NamespacedName{Namespace: hostNamespace, Name: "byohost-editor-" + hostName}
+			deleteErr := k8sClientUncached.Delete(ctx, &rbacv1.RoleBinding{ObjectMeta: v1.ObjectMeta{Name: rbKey.Name, Namespace: rbKey.Namespace}})
+			Expect(client.IgnoreNotFound(deleteErr)).To(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(byoAdmissionReconciler.Client.Get(ctx, rbKey, &rbacv1.RoleBinding{}))
+			}).Should(BeTrue())
+		})
+
 		// The bootstrap token of bootstrapUser, which the BootstrapKubeconfig
 		// controller binds to the host of the CSR.
 		token := &corev1.Secret{
@@ -118,7 +141,7 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 				"token-secret": []byte("0123456789abcdef"),
 			},
 		}
-		_, err := clientSetFake.CoreV1().Secrets("kube-system").Create(ctx, token, v1.CreateOptions{})
+		_, err = clientSetFake.CoreV1().Secrets("kube-system").Create(ctx, token, v1.CreateOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(func() {
 			err := clientSetFake.CoreV1().Secrets("kube-system").Delete(ctx, tokenSecretName, v1.DeleteOptions{})
@@ -511,6 +534,280 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 
 			_, err := getToken()
 			Expect(err).NotTo(HaveOccurred())
+		})
+	})
+
+	Context("When managing the per-host editor RoleBinding", func() {
+		var (
+			k8sClientUncached client.Client
+			rbKey             types.NamespacedName
+		)
+
+		BeforeEach(func() {
+			var err error
+			k8sClientUncached, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
+			Expect(err).NotTo(HaveOccurred())
+			rbKey = types.NamespacedName{Namespace: hostNamespace, Name: "byohost-editor-" + hostName}
+		})
+
+		It("should create a RoleBinding in the host's namespace when approving a CSR and grant access only to that namespace", func() {
+			// Install config/rbac/byohost_editor_role.yaml with the kustomize
+			// namePrefix ("byoh-"), as config/default does.
+			roleYAML, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", "byohost_editor_role.yaml"))
+			Expect(err).NotTo(HaveOccurred())
+			obj, _, err := scheme.Codecs.UniversalDeserializer().Decode(roleYAML, nil, nil)
+			Expect(err).NotTo(HaveOccurred())
+			clusterRole, ok := obj.(*rbacv1.ClusterRole)
+			Expect(ok).To(BeTrue())
+			clusterRole.Name = "byoh-byohost-editor-role"
+			if err = k8sClientUncached.Create(ctx, clusterRole); err != nil {
+				Expect(apierrors.IsAlreadyExists(err)).To(BeTrue(), "%v", err)
+			} else {
+				DeferCleanup(func() {
+					Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, clusterRole))).To(Succeed())
+				})
+			}
+
+			otherNamespace := &corev1.Namespace{ObjectMeta: v1.ObjectMeta{Name: "other-ns-" + util.RandomString(6)}}
+			Expect(k8sClientUncached.Create(ctx, otherNamespace)).To(Succeed())
+			otherByoHost := &infrastructurev1beta1.ByoHost{ObjectMeta: v1.ObjectMeta{Name: "other-host", Namespace: otherNamespace.Name}}
+			Expect(k8sClientUncached.Create(ctx, otherByoHost)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, otherByoHost))).To(Succeed())
+			})
+
+			csr := reconcileCSR(hostCSR())
+			Expect(csr.Status.Conditions).To(ConsistOf(approved))
+
+			rb := &rbacv1.RoleBinding{}
+			Expect(k8sClientUncached.Get(ctx, rbKey, rb)).To(Succeed())
+			Expect(rb.RoleRef).To(Equal(rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "ClusterRole",
+				Name:     "byoh-byohost-editor-role",
+			}))
+			Expect(rb.Subjects).To(ConsistOf(rbacv1.Subject{
+				APIGroup: rbacv1.GroupName,
+				Kind:     rbacv1.UserKind,
+				Name:     hostUser,
+			}))
+
+			// Impersonate the host and verify it can access ByoHosts and Events
+			// in its own namespace, but is forbidden in another namespace.
+			hostCfg := rest.CopyConfig(cfg)
+			hostCfg.Impersonate = rest.ImpersonationConfig{
+				UserName: hostUser,
+				Groups:   hostGroups,
+			}
+			hostClient, err := client.New(hostCfg, client.Options{Scheme: scheme.Scheme})
+			Expect(err).NotTo(HaveOccurred())
+
+			ownByoHost := &infrastructurev1beta1.ByoHost{ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: hostNamespace}}
+			Expect(hostClient.Create(ctx, ownByoHost)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, ownByoHost))).To(Succeed())
+			})
+
+			Expect(hostClient.Get(ctx, client.ObjectKeyFromObject(ownByoHost), &infrastructurev1beta1.ByoHost{})).To(Succeed())
+			Expect(hostClient.List(ctx, &infrastructurev1beta1.ByoHostList{}, client.InNamespace(hostNamespace))).To(Succeed())
+			ownByoHost.Status.HostInfo.Architecture = "amd64"
+			Expect(hostClient.Status().Update(ctx, ownByoHost)).To(Succeed())
+
+			ownEvent := &eventsv1.Event{
+				ObjectMeta:          v1.ObjectMeta{Name: "host-event-" + util.RandomString(6), Namespace: hostNamespace},
+				EventTime:           v1.MicroTime{Time: time.Now()},
+				ReportingController: "byoh-host-agent",
+				ReportingInstance:   hostName,
+				Action:              "Register",
+				Reason:              "HostRegistered",
+				Type:                corev1.EventTypeNormal,
+				Regarding:           corev1.ObjectReference{Kind: "ByoHost", Namespace: hostNamespace, Name: hostName},
+			}
+			Expect(hostClient.Create(ctx, ownEvent)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, ownEvent))).To(Succeed())
+			})
+
+			// Access to another namespace must be forbidden.
+			Expect(apierrors.IsForbidden(hostClient.Get(ctx, client.ObjectKeyFromObject(otherByoHost), &infrastructurev1beta1.ByoHost{}))).To(BeTrue())
+			Expect(apierrors.IsForbidden(hostClient.List(ctx, &infrastructurev1beta1.ByoHostList{}, client.InNamespace(otherNamespace.Name)))).To(BeTrue())
+			Expect(apierrors.IsForbidden(hostClient.Create(ctx, &infrastructurev1beta1.ByoHost{
+				ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: otherNamespace.Name},
+			}))).To(BeTrue())
+			Expect(apierrors.IsForbidden(hostClient.Create(ctx, &eventsv1.Event{
+				ObjectMeta:          v1.ObjectMeta{Name: "other-event-" + util.RandomString(6), Namespace: otherNamespace.Name},
+				EventTime:           v1.MicroTime{Time: time.Now()},
+				ReportingController: "byoh-host-agent",
+				ReportingInstance:   hostName,
+				Action:              "Register",
+				Reason:              "HostRegistered",
+				Type:                corev1.EventTypeNormal,
+				Regarding:           corev1.ObjectReference{Kind: "ByoHost", Namespace: otherNamespace.Name, Name: "other-host"},
+			}))).To(BeTrue())
+		})
+
+		It("should not create a RoleBinding when denying a CSR", func() {
+			csr := reconcileCSR(hostCSR().WithRequester("system:bootstrap:ABC/../x", bootstrapGroups...))
+			Expect(csr.Status.Conditions).To(HaveLen(1))
+			Expect(csr.Status.Conditions[0].Type).To(Equal(certv1.CertificateDenied))
+
+			Expect(apierrors.IsNotFound(k8sClientUncached.Get(ctx, rbKey, &rbacv1.RoleBinding{}))).To(BeTrue())
+		})
+
+		It("should keep an existing matching RoleBinding owned by the host's ByoHost without modifying it", func() {
+			existing := &rbacv1.RoleBinding{
+				ObjectMeta: v1.ObjectMeta{
+					Name:      rbKey.Name,
+					Namespace: rbKey.Namespace,
+					OwnerReferences: []v1.OwnerReference{{
+						APIVersion: infrastructurev1beta1.GroupVersion.String(),
+						Kind:       "ByoHost",
+						Name:       hostName,
+						UID:        types.UID("byohost-uid"),
+						Controller: ptr.To(true),
+					}},
+				},
+				RoleRef: rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName,
+					Kind:     "ClusterRole",
+					Name:     "byoh-byohost-editor-role",
+				},
+				Subjects: []rbacv1.Subject{{
+					APIGroup: rbacv1.GroupName,
+					Kind:     rbacv1.UserKind,
+					Name:     hostUser,
+				}},
+			}
+			Expect(k8sClientUncached.Create(ctx, existing)).To(Succeed())
+			WaitForObjectsToBePopulatedInCache(existing)
+
+			csr := reconcileCSR(builder.CertificateSigningRequest(renewalCSRName, hostUser, infrastructurev1beta1.HostsGroup, 2048).
+				WithRequester(hostUser, hostGroups...))
+			Expect(csr.Status.Conditions).To(ConsistOf(approved))
+
+			updated := &rbacv1.RoleBinding{}
+			Expect(k8sClientUncached.Get(ctx, rbKey, updated)).To(Succeed())
+			Expect(updated.ResourceVersion).To(Equal(existing.ResourceVersion))
+			Expect(updated.OwnerReferences).To(Equal(existing.OwnerReferences))
+		})
+
+		It("should update drifted subjects on an existing matching RoleBinding", func() {
+			existing := &rbacv1.RoleBinding{
+				ObjectMeta: v1.ObjectMeta{
+					Name:      rbKey.Name,
+					Namespace: rbKey.Namespace,
+				},
+				RoleRef: rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName,
+					Kind:     "ClusterRole",
+					Name:     "byoh-byohost-editor-role",
+				},
+				Subjects: []rbacv1.Subject{{
+					APIGroup: rbacv1.GroupName,
+					Kind:     rbacv1.UserKind,
+					Name:     "someone-else",
+				}},
+			}
+			Expect(k8sClientUncached.Create(ctx, existing)).To(Succeed())
+			WaitForObjectsToBePopulatedInCache(existing)
+
+			csr := reconcileCSR(hostCSR())
+			Expect(csr.Status.Conditions).To(ConsistOf(approved))
+
+			updated := &rbacv1.RoleBinding{}
+			Expect(k8sClientUncached.Get(ctx, rbKey, updated)).To(Succeed())
+			Expect(updated.Subjects).To(ConsistOf(rbacv1.Subject{
+				APIGroup: rbacv1.GroupName,
+				Kind:     rbacv1.UserKind,
+				Name:     hostUser,
+			}))
+		})
+
+		It("should refuse to overwrite a RoleBinding controlled by another resource and not approve the CSR", func() {
+			existing := &rbacv1.RoleBinding{
+				ObjectMeta: v1.ObjectMeta{
+					Name:      rbKey.Name,
+					Namespace: rbKey.Namespace,
+					OwnerReferences: []v1.OwnerReference{{
+						APIVersion: infrastructurev1beta1.GroupVersion.String(),
+						Kind:       "ByoMachine",
+						Name:       "other-machine",
+						UID:        types.UID("other-uid"),
+						Controller: ptr.To(true),
+					}},
+				},
+				RoleRef: rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName,
+					Kind:     "ClusterRole",
+					Name:     "byoh-byohost-editor-role",
+				},
+				Subjects: []rbacv1.Subject{{
+					APIGroup: rbacv1.GroupName,
+					Kind:     rbacv1.UserKind,
+					Name:     "other-user",
+				}},
+			}
+			Expect(k8sClientUncached.Create(ctx, existing)).To(Succeed())
+			WaitForObjectsToBePopulatedInCache(existing)
+
+			csr, err := hostCSR().Build()
+			Expect(err).NotTo(HaveOccurred())
+			csr.UID = csrUID
+			_, err = clientSetFake.CertificatesV1().CertificateSigningRequests().Create(ctx, csr, v1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(clientSetFake.CertificatesV1().CertificateSigningRequests().Delete(ctx, csr.Name, v1.DeleteOptions{})).To(Succeed())
+			})
+
+			_, err = byoAdmissionReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: csr.Name}})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("is controlled by ByoMachine/other-machine"))
+
+			updatedCSR, err := clientSetFake.CertificatesV1().CertificateSigningRequests().Get(ctx, csr.Name, v1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updatedCSR.Status.Conditions).To(BeEmpty())
+
+			unchanged := &rbacv1.RoleBinding{}
+			Expect(k8sClientUncached.Get(ctx, rbKey, unchanged)).To(Succeed())
+			Expect(unchanged.Subjects).To(Equal(existing.Subjects))
+		})
+
+		It("should refuse to overwrite a RoleBinding with an unexpected roleRef and not approve the CSR", func() {
+			existing := &rbacv1.RoleBinding{
+				ObjectMeta: v1.ObjectMeta{
+					Name:      rbKey.Name,
+					Namespace: rbKey.Namespace,
+				},
+				RoleRef: rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName,
+					Kind:     "ClusterRole",
+					Name:     "some-other-role",
+				},
+				Subjects: []rbacv1.Subject{{
+					APIGroup: rbacv1.GroupName,
+					Kind:     rbacv1.UserKind,
+					Name:     hostUser,
+				}},
+			}
+			Expect(k8sClientUncached.Create(ctx, existing)).To(Succeed())
+			WaitForObjectsToBePopulatedInCache(existing)
+
+			csr, err := hostCSR().Build()
+			Expect(err).NotTo(HaveOccurred())
+			csr.UID = csrUID
+			_, err = clientSetFake.CertificatesV1().CertificateSigningRequests().Create(ctx, csr, v1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(clientSetFake.CertificatesV1().CertificateSigningRequests().Delete(ctx, csr.Name, v1.DeleteOptions{})).To(Succeed())
+			})
+
+			_, err = byoAdmissionReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: csr.Name}})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("has unexpected roleRef"))
+
+			updatedCSR, err := clientSetFake.CertificatesV1().CertificateSigningRequests().Get(ctx, csr.Name, v1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updatedCSR.Status.Conditions).To(BeEmpty())
 		})
 	})
 })

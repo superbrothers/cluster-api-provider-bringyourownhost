@@ -43,6 +43,7 @@ var (
 	clientFake                            client.Client
 	clientSetFake                         = fakeclientset.NewSimpleClientset()
 	reconciler                            *controllers.ByoMachineReconciler
+	byoHostReconciler                     *controllers.ByoHostReconciler
 	byoClusterReconciler                  *controllers.ByoClusterReconciler
 	byoAdmissionReconciler                *controllers.ByoAdmissionReconciler
 	k8sInstallerConfigReconciler          *controllers.K8sInstallerConfigReconciler
@@ -134,6 +135,13 @@ var _ = BeforeSuite(func() {
 		RequeuePeriod: 3 * time.Second,
 	}
 	err = reconciler.SetupWithManager(context.TODO(), k8sManager)
+	Expect(err).NotTo(HaveOccurred())
+
+	byoHostReconciler = &controllers.ByoHostReconciler{
+		Client: k8sManager.GetClient(),
+		Scheme: k8sManager.GetScheme(),
+	}
+	err = byoHostReconciler.SetupWithManager(k8sManager)
 	Expect(err).NotTo(HaveOccurred())
 
 	byoClusterReconciler = &controllers.ByoClusterReconciler{
