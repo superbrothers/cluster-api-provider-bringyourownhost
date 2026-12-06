@@ -163,7 +163,7 @@ kubectl -n kube-system delete secret bootstrap-token-<token ID>
 
 ### 4. The agent updates the ByoHost status
 
-With the certificate, the agent gets the existing ByoHost named `<hostname>` in the namespace of `--namespace` (`default` by default) and reports the network interfaces, OS, and agent version in its status. The agent cannot create or modify the ByoHost metadata or spec; an administrator sets and updates labels (such as `role=control-plane` or `role=worker`) and annotations on the ByoHost. The `--label` flag of the agent is deprecated and ignored.
+With the certificate, the agent gets the existing ByoHost named `<hostname>` in the namespace of `--namespace` (`default` by default) and reports the platform of the host and the agent version in its status. The agent cannot create or modify the ByoHost metadata or spec; an administrator sets and updates labels (such as `role=control-plane` or `role=worker`) and annotations on the ByoHost. The `--label` flag of the agent is deprecated and ignored.
 
 A ByoMachine selects only the ByoHosts in its own namespace, so register the host in the namespace of the cluster that uses it. `clusterctl move` also moves only the objects in the namespace of the cluster.
 

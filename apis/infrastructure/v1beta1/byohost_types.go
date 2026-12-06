@@ -142,11 +142,6 @@ type ByoHostStatus struct {
 	// +optional
 	AgentInfo *AgentInfo `json:"agentInfo,omitempty"`
 
-	// Network returns the network status for each of the host's configured
-	// network interfaces.
-	// +optional
-	Network []NetworkStatus `json:"network,omitempty"`
-
 	// LastReset is the last reset of the host that the host agent has
 	// finished, for spec.resetRequested. It is absent until the agent first
 	// resets the host.
