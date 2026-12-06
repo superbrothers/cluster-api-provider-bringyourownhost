@@ -36,6 +36,9 @@ Check out [host registration and permissions](docs/host_registration.md) for how
 ## Host Lifecycle
 Check out [host lifecycle](docs/host_lifecycle.md) for how the hosts are attached to Machines and reset, and what to do when a host is not reset.
 
+## Multitenancy
+Check out [multitenancy design invariants](docs/multitenancy.md) for the namespace tenant boundary and the RBAC, API, and controller invariants enforced by tests.
+
 ## Project Status
 
 This project is currently a work-in-progress, in an Alpha state, so it may not be production ready. There is no backwards-compatibility guarantee at this point. For more details on the roadmap and upcoming features, check out the project's [issue](https://github.com/superbrothers/cluster-api-provider-bringyourownhost/issues) tracker on GitHub.
