@@ -176,8 +176,8 @@ The provider installs the following RBAC (`config/rbac`; the names get the prefi
 | Identity | User and groups | Permissions |
 |---|---|---|
 | Bootstrap token of a BootstrapKubeconfig | `system:bootstrap:<token ID>` in `system:bootstrappers` and `system:bootstrappers:byoh` | CertificateSigningRequests: create, get, list and watch (`byoh-csr-creator-clusterrole`) |
-| Host | `byoh:host:<namespace>:<hostname>` in `byoh:hosts` | ByoHosts in all namespaces: create, get, list and watch; `byohosts/status`: get, update and patch; events (`events.k8s.io`): create and patch (`byohost-editor-role`). Secrets in all namespaces: get (`secret-reader-clusterrole`). CertificateSigningRequests: create, get, list and watch (`byoh-csr-creator-clusterrole`) |
-| BYOH controller manager | the ServiceAccount `byoh-controller-manager` in `byoh-system` | `manager-role`, which includes all the verbs on Secrets in all namespaces, the resources of BYOH, and the approval of the CSRs of the signer `kubernetes.io/kube-apiserver-client` |
+| Host | `byoh:host:<namespace>:<hostname>` in `byoh:hosts` | ByoHosts in all namespaces: create, get, list and watch; `byohosts/status`: get, update and patch; events (`events.k8s.io`): create and patch (`byohost-editor-role`). CertificateSigningRequests: create, get, list and watch (`byoh-csr-creator-clusterrole`). While attached to a ByoMachine: get on only the bootstrap and installation Secrets of that ByoMachine in its namespace (`Role` and `RoleBinding` `byoh-secret-reader-<ByoMachine name>`) |
+| BYOH controller manager | the ServiceAccount `byoh-controller-manager` in `byoh-system` | `manager-role`, which includes all the verbs on Secrets in all namespaces, Roles and RoleBindings in all namespaces, the resources of BYOH, and the approval of the CSRs of the signer `kubernetes.io/kube-apiserver-client` |
 
 An agent creates the ByoHost of its host, and then writes only its status (see [Host lifecycle](host_lifecycle.md#who-writes-each-field)). The ByoHost webhook checks the creation, the update and the deletion of ByoHosts, and the update of their status:
 
@@ -226,4 +226,5 @@ When the certificate has expired, for example after the host was off for a long 
 
 The following are known, and are planned to be changed:
 
-- A host can get all the Secrets in all namespaces, and list all the ByoHosts. A compromised host can read the bootstrap data of the other hosts, which their ByoHosts refer to in `spec.bootstrapSecret`. In a self-hosted management cluster, it can also read `<cluster>-kubeconfig`, which is the administrator kubeconfig of the management cluster itself. It can also read the Secret of the bootstrap token of another host whose token ID it knows, and get the certificate of that host with the token before that host does. Planned: let a host read only the Secrets of its own ByoHost.
+- A host can list and watch ByoHosts in all namespaces because `byohost-editor-clusterrolebinding` is cluster-wide (it cannot read the Secrets that other ByoHosts refer to). Planned: scope `ByoHost` permissions to the host's own namespace with a `RoleBinding`.
+- `byoh:hosts` can create its own ByoHost and renew its certificate even after an administrator deletes its ByoHost. Planned: limit ByoHost creation to initial registration and check that the ByoHost exists before approving a renewal CSR.

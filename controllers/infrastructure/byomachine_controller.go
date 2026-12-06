@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/go-logr/logr"
 	infrav1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
@@ -55,6 +57,10 @@ const (
 	// ByoMachine was claiming or detaching. It is short, as the ByoMachine does
 	// not wait for a resource, and gives the cache time to catch up.
 	claimConflictRequeueAfter = 1 * time.Second
+	// hostSecretReaderNamePrefix is the prefix of the Role and RoleBinding
+	// created for an attached ByoHost to read only the Secrets of its
+	// ByoMachine.
+	hostSecretReaderNamePrefix = "byoh-secret-reader-"
 )
 
 // requeuePeriodOrDefault returns the requeue period, or DefaultRequeuePeriod
@@ -91,6 +97,7 @@ type ByoMachineReconciler struct {
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machines;machines/status,verbs=get;list;watch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -244,12 +251,18 @@ func (r *ByoMachineReconciler) reconcileDelete(ctx context.Context, machineScope
 
 	host := machineScope.ByoHost
 	if host == nil {
+		if err := r.deleteHostSecretRBAC(ctx, machineScope.ByoMachine); err != nil {
+			return reconcile.Result{}, err
+		}
 		controllerutil.RemoveFinalizer(machineScope.ByoMachine, infrav1.MachineFinalizer)
 		return reconcile.Result{}, nil
 	}
 
 	if isHostReset(host) {
 		logger.Info("Detaching the ByoHost, which the agent has reset", "byohost", host.Name)
+		if err := r.deleteHostSecretRBAC(ctx, machineScope.ByoMachine); err != nil {
+			return reconcile.Result{}, err
+		}
 		res, err := r.detachByoHost(ctx, host)
 		if err != nil || !res.IsZero() {
 			return res, err
@@ -347,6 +360,11 @@ func (r *ByoMachineReconciler) reconcileNormal(ctx context.Context, machineScope
 		v1beta1conditions.MarkFalse(machineScope.ByoMachine, infrav1.BYOHostReady, infrav1.InstallationSecretNotAvailableReason, clusterv1beta1.ConditionSeverityInfo, "")
 		r.Recorder.Eventf(machineScope.ByoHost, machineScope.ByoMachine, corev1.EventTypeNormal, "ByoHostAttachSucceeded", "AttachByoHost", "Attached to ByoMachine %s", machineScope.ByoMachine.Name)
 		r.Recorder.Eventf(machineScope.ByoMachine, machineScope.ByoHost, corev1.EventTypeNormal, "ByoHostAttachSucceeded", "AttachByoHost", "Attached ByoHost %s", machineScope.ByoHost.Name)
+	}
+
+	if err := r.reconcileHostSecretRBAC(ctx, machineScope, machineScope.ByoHost.Spec.BootstrapSecret, machineScope.ByoHost.Spec.InstallationSecret); err != nil {
+		logger.Error(err, "failed to reconcile host secret RBAC")
+		return ctrl.Result{}, err
 	}
 
 	if machineScope.ByoMachine.Status.HostInfo == (infrav1.HostInfo{}) {
@@ -531,8 +549,122 @@ func (r *ByoMachineReconciler) setInstallationSecretForByoHost(ctx context.Conte
 	if err = runtime.DefaultUnstructuredConverter.FromUnstructured(secret.(map[string]interface{}), secretRef); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to convert unstructured field, %s", err.Error())
 	}
+	// Grant the host read access to the installation Secret before exposing it
+	// on the ByoHost, so that the agent can read it immediately.
+	if err := r.reconcileHostSecretRBAC(ctx, machineScope, machineScope.ByoHost.Spec.BootstrapSecret, secretRef); err != nil {
+		return ctrl.Result{}, err
+	}
 	machineScope.ByoHost.Spec.InstallationSecret = secretRef
 	return ctrl.Result{}, helper.Patch(ctx, machineScope.ByoHost)
+}
+
+// hostSecretReaderRBACName returns the name of the Role and RoleBinding that
+// allow the attached ByoHost to read the Secrets of the ByoMachine.
+func hostSecretReaderRBACName(byoMachineName string) string {
+	return hostSecretReaderNamePrefix + byoMachineName
+}
+
+// reconcileHostSecretRBAC ensures a Role and RoleBinding in the namespace of
+// the ByoMachine granting the attached ByoHost user get access only to the
+// referenced Secrets. Both objects are owned by the ByoMachine so that garbage
+// collection removes them even if the finalizer is removed manually.
+func (r *ByoMachineReconciler) reconcileHostSecretRBAC(ctx context.Context, machineScope *byoMachineScope, secretRefs ...*corev1.ObjectReference) error {
+	host := machineScope.ByoHost
+	byoMachine := machineScope.ByoMachine
+	var secretNames []string
+	for _, ref := range secretRefs {
+		if ref == nil || ref.Name == "" {
+			continue
+		}
+		if ref.Namespace != "" && ref.Namespace != byoMachine.Namespace {
+			return fmt.Errorf("secret %s/%s is not in the namespace %s of ByoMachine %s", ref.Namespace, ref.Name, byoMachine.Namespace, byoMachine.Name)
+		}
+		secretNames = append(secretNames, ref.Name)
+	}
+	if len(secretNames) == 0 {
+		return nil
+	}
+	slices.Sort(secretNames)
+	secretNames = slices.Compact(secretNames)
+
+	scheme := r.Scheme
+	if scheme == nil {
+		scheme = r.Client.Scheme()
+	}
+	rbacName := hostSecretReaderRBACName(byoMachine.Name)
+
+	role := &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rbacName,
+			Namespace: byoMachine.Namespace,
+		},
+	}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, role, func() error {
+		if err := controllerutil.SetControllerReference(byoMachine, role, scheme); err != nil {
+			return err
+		}
+		role.Rules = []rbacv1.PolicyRule{{
+			APIGroups:     []string{""},
+			Resources:     []string{"secrets"},
+			ResourceNames: secretNames,
+			Verbs:         []string{"get"},
+		}}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("failed to reconcile Role %s/%s for ByoHost %s: %w", role.Namespace, role.Name, host.Name, err)
+	}
+
+	roleBinding := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rbacName,
+			Namespace: byoMachine.Namespace,
+		},
+	}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, roleBinding, func() error {
+		if err := controllerutil.SetControllerReference(byoMachine, roleBinding, scheme); err != nil {
+			return err
+		}
+		roleBinding.RoleRef = rbacv1.RoleRef{
+			APIGroup: rbacv1.GroupName,
+			Kind:     "Role",
+			Name:     role.Name,
+		}
+		roleBinding.Subjects = []rbacv1.Subject{{
+			APIGroup: rbacv1.GroupName,
+			Kind:     rbacv1.UserKind,
+			Name:     infrav1.HostUsername(host.Namespace, host.Name),
+		}}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("failed to reconcile RoleBinding %s/%s for ByoHost %s: %w", roleBinding.Namespace, roleBinding.Name, host.Name, err)
+	}
+
+	return nil
+}
+
+// deleteHostSecretRBAC removes the RoleBinding and Role created for the
+// ByoMachine so that the host can no longer read the Secrets once detached.
+func (r *ByoMachineReconciler) deleteHostSecretRBAC(ctx context.Context, byoMachine *infrav1.ByoMachine) error {
+	rbacName := hostSecretReaderRBACName(byoMachine.Name)
+	roleBinding := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rbacName,
+			Namespace: byoMachine.Namespace,
+		},
+	}
+	if err := r.Client.Delete(ctx, roleBinding); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete RoleBinding %s/%s: %w", roleBinding.Namespace, roleBinding.Name, err)
+	}
+	role := &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rbacName,
+			Namespace: byoMachine.Namespace,
+		},
+	}
+	if err := r.Client.Delete(ctx, role); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete Role %s/%s: %w", role.Namespace, role.Name, err)
+	}
+	return nil
 }
 
 func (r *ByoMachineReconciler) getInstallerConfigAndStatus(ctx context.Context, machineScope *byoMachineScope) (*unstructured.Unstructured, bool, error) {

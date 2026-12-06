@@ -15,6 +15,8 @@ import (
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/test/builder"
 	eventutils "github.com/superbrothers/cluster-api-provider-bringyourownhost/test/utils/events"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -29,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -907,6 +910,7 @@ var _ = Describe("Controllers/ByomachineController", func() {
 				})
 				racingReconciler = &controllers.ByoMachineReconciler{
 					Client:        racingClient,
+					Scheme:        k8sManager.GetScheme(),
 					ClusterCache:  reconciler.ClusterCache,
 					Recorder:      recorder,
 					RequeuePeriod: reconciler.RequeuePeriod,
@@ -1135,6 +1139,187 @@ var _ = Describe("Controllers/ByomachineController", func() {
 			// assert events
 			events := eventutils.CollectEvents(recorder.Events)
 			Expect(len(events)).Should(Equal(0))
+		})
+	})
+
+	Context("When a ByoHost is attached and detached for Secret RBAC", func() {
+		BeforeEach(func() {
+			ph, err := patch.NewHelper(capiCluster, k8sClientUncached)
+			Expect(err).ShouldNot(HaveOccurred())
+			capiCluster.Status.Initialization.InfrastructureProvisioned = ptr.To(true)
+			Expect(ph.Patch(ctx, capiCluster, patch.WithStatusObservedGeneration{})).Should(Succeed())
+			WaitForObjectToBeUpdatedInCache(capiCluster, func(object client.Object) bool {
+				return ptr.Deref(object.(*clusterv1.Cluster).Status.Initialization.InfrastructureProvisioned, false)
+			})
+		})
+
+		It("should allow the host to get only the Secrets of its ByoMachine, and revoke access on detach", func() {
+			byoHost = builder.ByoHost(defaultNamespace, "byohost-rbac-"+util.RandomString(6)).Build()
+			Expect(k8sClientUncached.Create(ctx, byoHost)).To(Succeed())
+			WaitForObjectsToBePopulatedInCache(byoHost)
+			DeferCleanup(func() {
+				_ = k8sClientUncached.Delete(ctx, byoHost)
+			})
+			node = builder.Node(defaultNamespace, byoHost.Name).Build()
+			Expect(clientFake.Create(ctx, node)).To(Succeed())
+			DeferCleanup(func() {
+				_ = clientFake.Delete(ctx, node)
+			})
+
+			bootstrapSecretName := "bootstrap-secret-" + util.RandomString(6)
+			bootstrapSecret := builder.Secret(defaultNamespace, bootstrapSecretName).Build()
+			bootstrapSecret.GenerateName = ""
+			bootstrapSecret.Name = bootstrapSecretName
+			Expect(k8sClientUncached.Create(ctx, bootstrapSecret)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClientUncached.Delete(ctx, bootstrapSecret)
+			})
+			machinePatch, err := patch.NewHelper(machine, k8sClientUncached)
+			Expect(err).NotTo(HaveOccurred())
+			machine.Spec.Bootstrap.DataSecretName = ptr.To(bootstrapSecretName)
+			Expect(machinePatch.Patch(ctx, machine)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(machine, func(object client.Object) bool {
+				return ptr.Deref(object.(*clusterv1.Machine).Spec.Bootstrap.DataSecretName, "") == bootstrapSecretName
+			})
+
+			installationSecretName := byoMachine.Name + "-installation"
+			installationSecret := builder.Secret(defaultNamespace, installationSecretName).Build()
+			installationSecret.GenerateName = ""
+			installationSecret.Name = installationSecretName
+			Expect(k8sClientUncached.Create(ctx, installationSecret)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClientUncached.Delete(ctx, installationSecret)
+			})
+
+			otherSecretName := "other-cluster-kubeconfig-" + util.RandomString(6)
+			otherSecret := builder.Secret(defaultNamespace, otherSecretName).Build()
+			otherSecret.GenerateName = ""
+			otherSecret.Name = otherSecretName
+			Expect(k8sClientUncached.Create(ctx, otherSecret)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClientUncached.Delete(ctx, otherSecret)
+			})
+
+			hostUser := infrastructurev1beta1.HostUsername(byoHost.Namespace, byoHost.Name)
+			authenticatedHost, err := testEnv.AddUser(envtest.User{
+				Name:   hostUser,
+				Groups: []string{infrastructurev1beta1.HostsGroup},
+			}, cfg)
+			Expect(err).NotTo(HaveOccurred())
+			hostClient, err := client.New(authenticatedHost.Config(), client.Options{Scheme: scheme.Scheme})
+			Expect(err).NotTo(HaveOccurred())
+
+			// Before attachment, the host cannot read any Secret.
+			Expect(apierrors.IsForbidden(hostClient.Get(ctx, client.ObjectKeyFromObject(bootstrapSecret), &corev1.Secret{}))).To(BeTrue())
+			Expect(apierrors.IsForbidden(hostClient.Get(ctx, client.ObjectKeyFromObject(otherSecret), &corev1.Secret{}))).To(BeTrue())
+
+			// Attach the ByoHost via reconcile.
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			rbacKey := types.NamespacedName{
+				Namespace: byoMachine.Namespace,
+				Name:      "byoh-secret-reader-" + byoMachine.Name,
+			}
+			role := &rbacv1.Role{}
+			Expect(k8sClientUncached.Get(ctx, rbacKey, role)).To(Succeed())
+			Expect(role.OwnerReferences).To(HaveLen(1))
+			Expect(role.OwnerReferences[0].UID).To(Equal(byoMachine.UID))
+			Expect(role.Rules).To(ConsistOf(rbacv1.PolicyRule{
+				APIGroups:     []string{""},
+				Resources:     []string{"secrets"},
+				ResourceNames: []string{bootstrapSecretName},
+				Verbs:         []string{"get"},
+			}))
+
+			roleBinding := &rbacv1.RoleBinding{}
+			Expect(k8sClientUncached.Get(ctx, rbacKey, roleBinding)).To(Succeed())
+			Expect(roleBinding.OwnerReferences).To(HaveLen(1))
+			Expect(roleBinding.OwnerReferences[0].UID).To(Equal(byoMachine.UID))
+			Expect(roleBinding.RoleRef).To(Equal(rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "Role",
+				Name:     role.Name,
+			}))
+			Expect(roleBinding.Subjects).To(ConsistOf(rbacv1.Subject{
+				APIGroup: rbacv1.GroupName,
+				Kind:     rbacv1.UserKind,
+				Name:     hostUser,
+			}))
+
+			// The attached host can read its bootstrap Secret, but not the
+			// installation Secret yet nor another Secret.
+			Expect(hostClient.Get(ctx, client.ObjectKeyFromObject(bootstrapSecret), &corev1.Secret{})).To(Succeed())
+			Expect(apierrors.IsForbidden(hostClient.Get(ctx, client.ObjectKeyFromObject(installationSecret), &corev1.Secret{}))).To(BeTrue())
+			Expect(apierrors.IsForbidden(hostClient.Get(ctx, client.ObjectKeyFromObject(otherSecret), &corev1.Secret{}))).To(BeTrue())
+
+			// Wait for the cache to observe the attachment, then set InstallerRef
+			// and a ready K8sInstallerConfig so the controller grants access to
+			// the installation Secret.
+			WaitForObjectToBeUpdatedInCache(byoHost, func(object client.Object) bool {
+				ref := object.(*infrastructurev1beta1.ByoHost).Spec.ByoMachineRef
+				return ref != nil && ref.UID == byoMachine.UID
+			})
+
+			k8sInstallerConfig = builder.K8sInstallerConfig(defaultNamespace, byoMachine.Name).Build()
+			k8sInstallerConfig.GenerateName = ""
+			k8sInstallerConfig.Name = byoMachine.Name
+			Expect(k8sClientUncached.Create(ctx, k8sInstallerConfig)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClientUncached.Delete(ctx, k8sInstallerConfig)
+			})
+			k8sInstallerConfig.Status = infrastructurev1beta1.K8sInstallerConfigStatus{
+				Ready: true,
+				InstallationSecret: &corev1.ObjectReference{
+					Kind:      "Secret",
+					Namespace: defaultNamespace,
+					Name:      installationSecretName,
+				},
+			}
+			Expect(k8sClientUncached.Status().Update(ctx, k8sInstallerConfig)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(k8sInstallerConfig, func(object client.Object) bool {
+				return object.(*infrastructurev1beta1.K8sInstallerConfig).Status.Ready
+			})
+
+			ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
+			Expect(err).NotTo(HaveOccurred())
+			byoMachine.Spec.InstallerRef = &corev1.ObjectReference{
+				Kind:       "K8sInstallerConfigTemplate",
+				Namespace:  defaultNamespace,
+				Name:       defaultK8sInstallerConfigTemplateName,
+				APIVersion: "infrastructure.cluster.x-k8s.io/v1beta1",
+			}
+			Expect(ph.Patch(ctx, byoMachine)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
+				return object.(*infrastructurev1beta1.ByoMachine).Spec.InstallerRef != nil
+			})
+
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(k8sClientUncached.Get(ctx, rbacKey, role)).To(Succeed())
+			Expect(role.Rules).To(HaveLen(1))
+			Expect(role.Rules[0].ResourceNames).To(ConsistOf(bootstrapSecretName, installationSecretName))
+
+			Expect(hostClient.Get(ctx, client.ObjectKeyFromObject(bootstrapSecret), &corev1.Secret{})).To(Succeed())
+			Expect(hostClient.Get(ctx, client.ObjectKeyFromObject(installationSecret), &corev1.Secret{})).To(Succeed())
+			Expect(apierrors.IsForbidden(hostClient.Get(ctx, client.ObjectKeyFromObject(otherSecret), &corev1.Secret{}))).To(BeTrue())
+
+			// Delete the ByoMachine and report host reset so the controller
+			// detaches the host and revokes the Secret RBAC.
+			Expect(k8sClientUncached.Delete(ctx, byoMachine)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
+				return !object.(*infrastructurev1beta1.ByoMachine).DeletionTimestamp.IsZero()
+			})
+			reportHostReset(k8sClientUncached, byoHost, byoMachine.UID)
+
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(apierrors.IsNotFound(k8sClientUncached.Get(ctx, rbacKey, &rbacv1.RoleBinding{}))).To(BeTrue())
+			Expect(apierrors.IsNotFound(k8sClientUncached.Get(ctx, rbacKey, &rbacv1.Role{}))).To(BeTrue())
+			Expect(apierrors.IsForbidden(hostClient.Get(ctx, client.ObjectKeyFromObject(bootstrapSecret), &corev1.Secret{}))).To(BeTrue())
+			Expect(apierrors.IsForbidden(hostClient.Get(ctx, client.ObjectKeyFromObject(installationSecret), &corev1.Secret{}))).To(BeTrue())
 		})
 	})
 })

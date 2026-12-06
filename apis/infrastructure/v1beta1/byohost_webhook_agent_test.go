@@ -15,6 +15,9 @@ import (
 	byohv1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/test/builder"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
@@ -97,6 +100,36 @@ var _ = Describe("ByohostWebhook with the agent", func() {
 			Expect(v1beta1conditions.GetReason(getByoHost(), byohv1beta1.K8sNodeBootstrapSucceeded)).To(Equal(byohv1beta1.WaitingForByoMachineRefReason))
 
 			By("attaching the host as the controller does")
+			secretRole := &rbacv1.Role{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "byoh-secret-reader-byomachine1"},
+				Rules: []rbacv1.PolicyRule{{
+					APIGroups:     []string{""},
+					Resources:     []string{"secrets"},
+					ResourceNames: []string{"byomachine1", "byomachine1-installation"},
+					Verbs:         []string{"get"},
+				}},
+			}
+			Expect(k8sClient.Create(ctx, secretRole)).To(Succeed())
+			DeferCleanup(func() {
+				if err := k8sClient.Delete(ctx, secretRole); err != nil && !apierrors.IsNotFound(err) {
+					Expect(err).NotTo(HaveOccurred())
+				}
+			})
+			secretRoleBinding := &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "byoh-secret-reader-byomachine1"},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: secretRole.Name},
+				Subjects: []rbacv1.Subject{{
+					APIGroup: rbacv1.GroupName,
+					Kind:     rbacv1.UserKind,
+					Name:     byohv1beta1.HostUsername(key.Namespace, key.Name),
+				}},
+			}
+			Expect(k8sClient.Create(ctx, secretRoleBinding)).To(Succeed())
+			DeferCleanup(func() {
+				if err := k8sClient.Delete(ctx, secretRoleBinding); err != nil && !apierrors.IsNotFound(err) {
+					Expect(err).NotTo(HaveOccurred())
+				}
+			})
 			patchSpec(func(spec *byohv1beta1.ByoHostSpec) {
 				spec.ByoMachineRef = &byohv1beta1.ByoMachineReference{Name: "byomachine1", UID: "uid-of-byomachine1"}
 				spec.BootstrapSecret = &corev1.ObjectReference{Kind: "Secret", Namespace: "default", Name: "byomachine1"}
@@ -128,6 +161,8 @@ var _ = Describe("ByohostWebhook with the agent", func() {
 			Expect(byoHost.Status.LastReset.ByoMachineUID).To(Equal(byoHost.Spec.ByoMachineRef.UID))
 
 			By("detaching the host as the controller does")
+			Expect(k8sClient.Delete(ctx, secretRoleBinding)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, secretRole)).To(Succeed())
 			patchSpec(func(spec *byohv1beta1.ByoHostSpec) {
 				*spec = byohv1beta1.ByoHostSpec{}
 			})

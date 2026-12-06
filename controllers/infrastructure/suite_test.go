@@ -127,6 +127,7 @@ var _ = BeforeSuite(func() {
 	recorder = events.NewFakeRecorder(32)
 	reconciler = &controllers.ByoMachineReconciler{
 		Client:       k8sManager.GetClient(),
+		Scheme:       k8sManager.GetScheme(),
 		ClusterCache: clustercache.NewFakeClusterCache(clientFake, client.ObjectKey{Name: capiCluster.Name, Namespace: capiCluster.Namespace}),
 		Recorder:     recorder,
 		// Differs from the default, to check that the reconciler uses it.
