@@ -42,6 +42,10 @@ type HostReconciler struct {
 	// resets the host. The file exists only while the components that the
 	// agent has installed are on the host.
 	UninstallScriptPath string
+	// ProvisionedHostDetector detects whether the host is already provisioned
+	// as a Kubernetes node and verifies its cluster CA hash against the
+	// bootstrap secret. When nil, DefaultProvisionedHostDetector() is used.
+	ProvisionedHostDetector *ProvisionedHostDetector
 }
 
 const (
@@ -129,6 +133,15 @@ func (r *HostReconciler) reconcileNormal(ctx context.Context, byoHost *infrastru
 			return ctrl.Result{}, err
 		}
 
+		provisioned, err := r.provisionedHostDetector().IsProvisioned()
+		if err != nil {
+			logger.Error(err, "error checking whether host is already provisioned")
+			return ctrl.Result{}, err
+		}
+		if provisioned {
+			return r.reconcileProvisionedHost(ctx, byoHost, bootstrapScript)
+		}
+
 		if r.SkipK8sInstallation {
 			logger.Info("Skipping installation of k8s components")
 		} else if !v1beta1conditions.IsTrue(byoHost, infrastructurev1beta1.K8sComponentsInstallationSucceeded) {
@@ -168,6 +181,34 @@ func (r *HostReconciler) reconcileNormal(ctx context.Context, byoHost *infrastru
 		v1beta1conditions.MarkTrue(byoHost, infrastructurev1beta1.K8sNodeBootstrapSucceeded)
 	}
 
+	return ctrl.Result{}, nil
+}
+
+func (r *HostReconciler) provisionedHostDetector() *ProvisionedHostDetector {
+	if r.ProvisionedHostDetector != nil {
+		return r.ProvisionedHostDetector
+	}
+	return DefaultProvisionedHostDetector()
+}
+
+// reconcileProvisionedHost handles a host that already has Kubernetes node or
+// control-plane files when K8sNodeBootstrapSucceeded is not yet True (for
+// example, after clusterctl move). It adopts the host without running any
+// commands if the cluster CA matches the bootstrap secret, and refuses without
+// resetting otherwise.
+func (r *HostReconciler) reconcileProvisionedHost(ctx context.Context, byoHost *infrastructurev1beta1.ByoHost, bootstrapScript string) (ctrl.Result, error) {
+	logger := ctrl.LoggerFrom(ctx).WithValues("ByoHost", byoHost.Name)
+	if err := r.provisionedHostDetector().VerifyBootstrapCA(bootstrapScript); err != nil {
+		logger.Error(err, "host is already provisioned and does not match the bootstrap secret; refusing to re-bootstrap or reset")
+		r.Recorder.Eventf(byoHost, nil, corev1.EventTypeWarning, "HostAlreadyProvisioned", "BootstrapK8sNode", "%v", err)
+		v1beta1conditions.MarkFalse(byoHost, infrastructurev1beta1.K8sNodeBootstrapSucceeded, infrastructurev1beta1.HostAlreadyProvisionedReason, clusterv1beta1.ConditionSeverityError, "%v", err)
+		return ctrl.Result{}, nil
+	}
+
+	logger.Info("host is already provisioned for this cluster; adopting without re-bootstrapping")
+	r.Recorder.Eventf(byoHost, nil, corev1.EventTypeNormal, "HostAdopted", "BootstrapK8sNode", "adopted already provisioned host")
+	v1beta1conditions.MarkTrue(byoHost, infrastructurev1beta1.K8sComponentsInstallationSucceeded)
+	v1beta1conditions.MarkTrue(byoHost, infrastructurev1beta1.K8sNodeBootstrapSucceeded)
 	return ctrl.Result{}, nil
 }
 

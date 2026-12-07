@@ -59,12 +59,13 @@ var _ = Describe("ByohostWebhook with the agent", func() {
 		cmdRunner = &cloudinitfakes.FakeICmdRunner{}
 		uninstallScriptPath = filepath.Join(GinkgoT().TempDir(), "uninstall.sh")
 		hostReconciler = &reconciler.HostReconciler{
-			Client:              ValidUserK8sClient,
-			CmdRunner:           cmdRunner,
-			FileWriter:          &cloudinitfakes.FakeIFileWriter{},
-			TemplateParser:      &cloudinitfakes.FakeITemplateParser{},
-			Recorder:            events.NewFakeRecorder(100),
-			UninstallScriptPath: uninstallScriptPath,
+			Client:                  ValidUserK8sClient,
+			CmdRunner:               cmdRunner,
+			FileWriter:              &cloudinitfakes.FakeIFileWriter{},
+			TemplateParser:          &cloudinitfakes.FakeITemplateParser{},
+			Recorder:                events.NewFakeRecorder(100),
+			UninstallScriptPath:     uninstallScriptPath,
+			ProvisionedHostDetector: reconciler.NewProvisionedHostDetectorWithRoot(GinkgoT().TempDir()),
 		}
 		registrar = &registration.HostRegistrar{K8sClient: ValidUserK8sClient}
 

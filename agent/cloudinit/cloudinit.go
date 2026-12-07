@@ -44,6 +44,24 @@ type Files struct {
 	Append      bool   `json:"append,omitempty"`
 }
 
+// ParseWriteFiles parses the write_files directive of a cloud-init bootstrap
+// script and decodes each file's content according to its encoding.
+func ParseWriteFiles(bootstrapScript string) ([]Files, error) {
+	cloudInitData := bootstrapConfig{}
+	if err := yaml.Unmarshal([]byte(bootstrapScript), &cloudInitData); err != nil {
+		return nil, errors.Wrap(err, "error parsing write_files action")
+	}
+	for i := range cloudInitData.FilesToWrite {
+		encodings := parseEncodingScheme(cloudInitData.FilesToWrite[i].Encoding)
+		decoded, err := decodeContent(cloudInitData.FilesToWrite[i].Content, encodings)
+		if err != nil {
+			return nil, errors.Wrapf(err, "error decoding content for %s", cloudInitData.FilesToWrite[i].Path)
+		}
+		cloudInitData.FilesToWrite[i].Content = decoded
+	}
+	return cloudInitData.FilesToWrite, nil
+}
+
 // Execute performs the following operations on the bootstrap script
 //   - parse the script to get the cloudinit data
 //   - execute the write_files directive

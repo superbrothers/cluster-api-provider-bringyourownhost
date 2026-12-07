@@ -51,13 +51,14 @@ var _ = Describe("Byohost Agent Tests", func() {
 		recorder = events.NewFakeRecorder(32)
 		uninstallScriptPath = filepath.Join(GinkgoT().TempDir(), "uninstall.sh")
 		hostReconciler = &reconciler.HostReconciler{
-			Client:              k8sClient,
-			CmdRunner:           fakeCommandRunner,
-			FileWriter:          fakeFileWriter,
-			TemplateParser:      fakeTemplateParser,
-			Recorder:            recorder,
-			SkipK8sInstallation: false,
-			UninstallScriptPath: uninstallScriptPath,
+			Client:                  k8sClient,
+			CmdRunner:               fakeCommandRunner,
+			FileWriter:              fakeFileWriter,
+			TemplateParser:          fakeTemplateParser,
+			Recorder:                recorder,
+			SkipK8sInstallation:     false,
+			UninstallScriptPath:     uninstallScriptPath,
+			ProvisionedHostDetector: reconciler.NewProvisionedHostDetectorWithRoot(GinkgoT().TempDir()),
 		}
 	})
 
