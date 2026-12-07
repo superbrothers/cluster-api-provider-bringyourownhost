@@ -17,6 +17,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	infrastructurev1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -494,6 +495,22 @@ func verifyHostRestartPreservesNode(ctx context.Context, specName string, hosts 
 		g.Expect(ready).To(BeTrue(), "Node %s did not return to Ready after restart", workerHostName)
 	}, e2eConfig.GetIntervals(specName, "wait-nodes-ready")...).Should(Succeed())
 
+	// Wait for controller Deployments (which may have been scheduled on the restarted worker)
+	// to become ready again so subsequent webhook-backed API calls do not fail with connection refused.
+	Eventually(func(g Gomega) {
+		var deployments appsv1.DeploymentList
+		g.Expect(workloadClient.List(ctx, &deployments)).To(Succeed())
+		for i := range deployments.Items {
+			dep := &deployments.Items[i]
+			if dep.Spec.Replicas == nil || *dep.Spec.Replicas == 0 {
+				continue
+			}
+			g.Expect(dep.Status.ReadyReplicas).To(BeNumerically(">=", *dep.Spec.Replicas),
+				"Deployment %s/%s is not ready after worker restart (%d/%d)",
+				dep.Namespace, dep.Name, dep.Status.ReadyReplicas, *dep.Spec.Replicas)
+		}
+	}, e2eConfig.GetIntervals(specName, "wait-controllers")...).Should(Succeed())
+
 	postRestart := captureHostNodeState(ctx, hosts.dockerClient, workloadClient, workerHostName)
 	Expect(postRestart.NodeUID).To(Equal(preRestart.NodeUID), "Node UID changed after restarting %s", workerHostName)
 	Expect(postRestart.NodeCreationTimestamp).To(Equal(preRestart.NodeCreationTimestamp), "Node CreationTimestamp changed after restarting %s", workerHostName)
@@ -522,18 +539,20 @@ func verifyMismatchedCARejectsHost(
 	beforeMismatch := containerUTCTimestamp(ctx, hosts.dockerClient, freeWorkerName)
 
 	workloadClient := workloadProxy.GetClient()
-	mdList := framework.GetMachineDeploymentsByCluster(ctx, framework.GetMachineDeploymentsByClusterInput{
-		Lister:      workloadClient,
-		ClusterName: clusterName,
-		Namespace:   namespace,
-	})
-	Expect(mdList).To(HaveLen(1))
-	md := mdList[0]
+	Eventually(func(g Gomega) {
+		mdList := framework.GetMachineDeploymentsByCluster(ctx, framework.GetMachineDeploymentsByClusterInput{
+			Lister:      workloadClient,
+			ClusterName: clusterName,
+			Namespace:   namespace,
+		})
+		g.Expect(mdList).To(HaveLen(1))
+		md := mdList[0]
 
-	patchHelper, err := v1beta1patch.NewHelper(md, workloadClient)
-	Expect(err).NotTo(HaveOccurred())
-	md.Spec.Replicas = ptr.To(int32(workerCount + 1)) //nolint:gosec
-	Expect(patchHelper.Patch(ctx, md)).To(Succeed())
+		patchHelper, err := v1beta1patch.NewHelper(md, workloadClient)
+		g.Expect(err).NotTo(HaveOccurred())
+		md.Spec.Replicas = ptr.To(int32(workerCount + 1)) //nolint:gosec
+		g.Expect(patchHelper.Patch(ctx, md)).To(Succeed())
+	}, "2m", "2s").Should(Succeed())
 
 	hostKey := k8stypes.NamespacedName{Namespace: namespace, Name: freeWorkerName}
 	Eventually(func(g Gomega) {
