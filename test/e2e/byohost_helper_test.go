@@ -103,6 +103,23 @@ func (h *byoHosts) Start(ctx context.Context, namespace string, hosts []byoHost)
 	h.controlPlaneEndpointIP = os.Getenv(controlPlaneEndpointIPVariable)
 }
 
+// Add creates additional worker hosts after Start, runs the agent on each of
+// them in the namespace, and sets the role label on their ByoHosts. Control
+// plane hosts cannot be added after Start because the load balancer is
+// configured once with the initial control plane hosts.
+func (h *byoHosts) Add(ctx context.Context, namespace string, hosts ...byoHost) {
+	Expect(h.loadBalancer).NotTo(BeEmpty(), "Start must be called before Add")
+	for _, host := range hosts {
+		Expect(host.Role).To(Equal(workerRole), "only worker hosts can be added after Start, got %s for %s", host.Role, host.Name)
+	}
+	for _, host := range hosts {
+		h.startHost(ctx, namespace, host)
+	}
+	for _, host := range hosts {
+		labelByoHost(ctx, namespace, host)
+	}
+}
+
 // startHost creates the host and runs the agent on it, writing the log of the
 // agent to a file.
 func (h *byoHosts) startHost(ctx context.Context, namespace string, host byoHost) {
@@ -157,6 +174,25 @@ func labelByoHost(ctx context.Context, namespace string, host byoHost) {
 		byoHost.Labels["role"] = string(host.Role)
 		return patchHelper.Patch(ctx, byoHost)
 	}, "2m", "1s").Should(Succeed(), "failed to label ByoHost %s", key)
+}
+
+// unlabelByoHost removes the role label from the ByoHost so that
+// ByoMachineTemplates no longer select it once it is free.
+func unlabelByoHost(ctx context.Context, namespace, hostName string) {
+	mgmtClient := bootstrapClusterProxy.GetClient()
+	key := k8stypes.NamespacedName{Namespace: namespace, Name: hostName}
+	Eventually(func() error {
+		byoHost := &infrastructurev1beta1.ByoHost{}
+		if err := mgmtClient.Get(ctx, key, byoHost); err != nil {
+			return err
+		}
+		patchHelper, err := v1beta1patch.NewHelper(byoHost, mgmtClient)
+		if err != nil {
+			return err
+		}
+		delete(byoHost.Labels, "role")
+		return patchHelper.Patch(ctx, byoHost)
+	}, "2m", "1s").Should(Succeed(), "failed to remove role label from ByoHost %s", key)
 }
 
 // LogFiles returns the files of the logs of the agents. It returns nil if
