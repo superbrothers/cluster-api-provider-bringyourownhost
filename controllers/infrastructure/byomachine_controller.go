@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -41,6 +40,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	clusterctlv1 "sigs.k8s.io/cluster-api/cmd/clusterctl/api/v1alpha3"
 	"sigs.k8s.io/cluster-api/util/annotations"
 )
 
@@ -250,6 +250,18 @@ func (r *ByoMachineReconciler) reconcileDelete(ctx context.Context, machineScope
 	logger := log.FromContext(ctx).WithValues("cluster", machineScope.Cluster.Name)
 	logger.Info("Deleting ByoMachine")
 
+	// When clusterctl deletes a ByoMachine from the source management cluster
+	// during move, do not request a host reset; remove the finalizer after
+	// cleaning up the host Secret RBAC.
+	if _, ok := machineScope.ByoMachine.Annotations[clusterctlv1.DeleteForMoveAnnotation]; ok {
+		logger.Info("Deleting ByoMachine for clusterctl move without resetting ByoHost")
+		if err := r.deleteHostSecretRBAC(ctx, machineScope.ByoMachine); err != nil {
+			return reconcile.Result{}, err
+		}
+		controllerutil.RemoveFinalizer(machineScope.ByoMachine, infrav1.MachineFinalizer)
+		return reconcile.Result{}, nil
+	}
+
 	host := machineScope.ByoHost
 	if host == nil {
 		if err := r.deleteHostSecretRBAC(ctx, machineScope.ByoMachine); err != nil {
@@ -354,18 +366,11 @@ func (r *ByoMachineReconciler) reconcileNormal(ctx context.Context, machineScope
 		return reconcile.Result{}, nil
 	}
 
-	// If there is not yet an byoHost for this byoMachine,
-	// then pick one from the host capacity pool
 	if machineScope.ByoHost == nil {
-		logger.Info("Attempting host reservation")
-		res, err := r.attachByoHost(ctx, machineScope)
-		// No ByoHost is attached while it waits for a free one.
+		res, err := r.ensureByoHost(ctx, machineScope)
 		if err != nil || machineScope.ByoHost == nil {
 			return res, err
 		}
-		v1beta1conditions.MarkFalse(machineScope.ByoMachine, infrav1.BYOHostReady, infrav1.InstallationSecretNotAvailableReason, clusterv1beta1.ConditionSeverityInfo, "")
-		r.Recorder.Eventf(machineScope.ByoHost, machineScope.ByoMachine, corev1.EventTypeNormal, "ByoHostAttachSucceeded", "AttachByoHost", "Attached to ByoMachine %s", machineScope.ByoMachine.Name)
-		r.Recorder.Eventf(machineScope.ByoMachine, machineScope.ByoHost, corev1.EventTypeNormal, "ByoHostAttachSucceeded", "AttachByoHost", "Attached ByoHost %s", machineScope.ByoHost.Name)
 	}
 
 	if err := r.reconcileHostSecretRBAC(ctx, machineScope, machineScope.ByoHost.Spec.BootstrapSecret, machineScope.ByoHost.Spec.InstallationSecret); err != nil {
@@ -495,12 +500,8 @@ func (r *ByoMachineReconciler) setNodeProviderID(ctx context.Context, remoteClie
 	}
 
 	if node.Spec.ProviderID != "" {
-		var match bool
-		match, err = regexp.MatchString(fmt.Sprintf("%s%s/.+", ProviderIDPrefix, host.Name), node.Spec.ProviderID)
-		if err != nil {
-			return "", err
-		}
-		if match {
+		prefix := fmt.Sprintf("%s%s/", ProviderIDPrefix, host.Name)
+		if strings.HasPrefix(node.Spec.ProviderID, prefix) && len(node.Spec.ProviderID) > len(prefix) {
 			return node.Spec.ProviderID, nil
 		}
 		return "", errors.New("invalid format for node.Spec.ProviderID")
@@ -713,6 +714,84 @@ func byoHostByoMachineName(o client.Object) []string {
 		return []string{""}
 	}
 	return []string{host.Spec.ByoMachineRef.Name}
+}
+
+// ensureByoHost either reattaches the moved ByoHost identified by
+// spec.providerID or claims a free host from the pool.
+func (r *ByoMachineReconciler) ensureByoHost(ctx context.Context, machineScope *byoMachineScope) (ctrl.Result, error) {
+	logger := log.FromContext(ctx).WithValues("cluster", machineScope.Cluster.Name)
+	if machineScope.ByoMachine.Spec.ProviderID != "" {
+		return r.reattachByoHost(ctx, machineScope)
+	}
+
+	logger.Info("Attempting host reservation")
+	res, err := r.attachByoHost(ctx, machineScope)
+	// No ByoHost is attached while it waits for a free one.
+	if err != nil || machineScope.ByoHost == nil {
+		return res, err
+	}
+	v1beta1conditions.MarkFalse(machineScope.ByoMachine, infrav1.BYOHostReady, infrav1.InstallationSecretNotAvailableReason, clusterv1beta1.ConditionSeverityInfo, "")
+	r.Recorder.Eventf(machineScope.ByoHost, machineScope.ByoMachine, corev1.EventTypeNormal, "ByoHostAttachSucceeded", "AttachByoHost", "Attached to ByoMachine %s", machineScope.ByoMachine.Name)
+	r.Recorder.Eventf(machineScope.ByoMachine, machineScope.ByoHost, corev1.EventTypeNormal, "ByoHostAttachSucceeded", "AttachByoHost", "Attached ByoHost %s", machineScope.ByoHost.Name)
+	return ctrl.Result{}, nil
+}
+
+// parseHostNameFromProviderID extracts the ByoHost name from a providerID of
+// the form "byoh://<hostName>/<suffix>".
+func parseHostNameFromProviderID(providerID string) (string, bool) {
+	rest, ok := strings.CutPrefix(providerID, ProviderIDPrefix)
+	if !ok {
+		return "", false
+	}
+	hostName, suffix, ok := strings.Cut(rest, "/")
+	if !ok || hostName == "" || suffix == "" {
+		return "", false
+	}
+	return hostName, true
+}
+
+// reattachByoHost updates spec.byoMachineRef.uid on the ByoHost referenced by
+// ByoMachine.spec.providerID after a clusterctl move, where the ByoMachine gets
+// a new UID on the target management cluster. It never falls back to allocating
+// another host from the free pool.
+func (r *ByoMachineReconciler) reattachByoHost(ctx context.Context, machineScope *byoMachineScope) (ctrl.Result, error) {
+	logger := log.FromContext(ctx).WithValues("cluster", machineScope.Cluster.Name)
+	providerID := machineScope.ByoMachine.Spec.ProviderID
+	hostName, ok := parseHostNameFromProviderID(providerID)
+	if !ok {
+		return ctrl.Result{}, reconcile.TerminalError(fmt.Errorf("invalid providerID %q", providerID))
+	}
+
+	host := &infrav1.ByoHost{}
+	key := client.ObjectKey{Namespace: machineScope.ByoMachine.Namespace, Name: hostName}
+	if err := r.Client.Get(ctx, key, host); err != nil {
+		if apierrors.IsNotFound(err) {
+			logger.Info("Waiting for moved ByoHost referenced by providerID", "byohost", hostName)
+			return ctrl.Result{RequeueAfter: requeuePeriodOrDefault(r.RequeuePeriod)}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	if host.Spec.ByoMachineRef == nil ||
+		host.Spec.ByoMachineRef.Name != machineScope.ByoMachine.Name ||
+		!strings.HasPrefix(providerID, ProviderIDPrefix+host.Name+"/") {
+		return ctrl.Result{}, fmt.Errorf("byohost %s/%s is not attached to byomachine %s", host.Namespace, host.Name, machineScope.ByoMachine.Name)
+	}
+
+	base := host.DeepCopy()
+	host.Spec.ByoMachineRef.UID = machineScope.ByoMachine.UID
+	if err := r.Client.Patch(ctx, host, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		if apierrors.IsConflict(err) {
+			logger.Info("ByoHost changed while reattaching it, trying again", "byohost", host.Name)
+			return ctrl.Result{RequeueAfter: claimConflictRequeueAfter}, nil
+		}
+		logger.Error(err, "failed to reattach byohost", "byohost", host.Name)
+		return ctrl.Result{}, err
+	}
+
+	logger.Info("Reattached ByoHost after move", "byohost", host.Name)
+	machineScope.ByoHost = host
+	return ctrl.Result{}, nil
 }
 
 func (r *ByoMachineReconciler) attachByoHost(ctx context.Context, machineScope *byoMachineScope) (ctrl.Result, error) {
