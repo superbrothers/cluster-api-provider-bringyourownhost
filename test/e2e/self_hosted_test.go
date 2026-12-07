@@ -495,19 +495,28 @@ func verifyHostRestartPreservesNode(ctx context.Context, specName string, hosts 
 		g.Expect(ready).To(BeTrue(), "Node %s did not return to Ready after restart", workerHostName)
 	}, e2eConfig.GetIntervals(specName, "wait-nodes-ready")...).Should(Succeed())
 
-	// Wait for controller Deployments (which may have been scheduled on the restarted worker)
+	// Wait for management controller Deployments (which may have been scheduled on the restarted worker)
 	// to become ready again so subsequent webhook-backed API calls do not fail with connection refused.
+	controllerNamespaces := []string{
+		"byoh-system",
+		"capi-system",
+		"capi-kubeadm-bootstrap-system",
+		"capi-kubeadm-control-plane-system",
+		"cert-manager",
+	}
 	Eventually(func(g Gomega) {
-		var deployments appsv1.DeploymentList
-		g.Expect(workloadClient.List(ctx, &deployments)).To(Succeed())
-		for i := range deployments.Items {
-			dep := &deployments.Items[i]
-			if dep.Spec.Replicas == nil || *dep.Spec.Replicas == 0 {
-				continue
+		for _, ns := range controllerNamespaces {
+			var deployments appsv1.DeploymentList
+			g.Expect(workloadClient.List(ctx, &deployments, ctrlclient.InNamespace(ns))).To(Succeed())
+			for i := range deployments.Items {
+				dep := &deployments.Items[i]
+				if dep.Spec.Replicas == nil || *dep.Spec.Replicas == 0 {
+					continue
+				}
+				g.Expect(dep.Status.ReadyReplicas).To(BeNumerically(">=", *dep.Spec.Replicas),
+					"Deployment %s/%s is not ready after worker restart (%d/%d)",
+					dep.Namespace, dep.Name, dep.Status.ReadyReplicas, *dep.Spec.Replicas)
 			}
-			g.Expect(dep.Status.ReadyReplicas).To(BeNumerically(">=", *dep.Spec.Replicas),
-				"Deployment %s/%s is not ready after worker restart (%d/%d)",
-				dep.Namespace, dep.Name, dep.Status.ReadyReplicas, *dep.Spec.Replicas)
 		}
 	}, e2eConfig.GetIntervals(specName, "wait-controllers")...).Should(Succeed())
 
