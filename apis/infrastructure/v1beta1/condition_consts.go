@@ -62,6 +62,12 @@ const (
 	// failed to uninstall the k8s components while it resets the host for
 	// spec.resetRequested. The agent tries again.
 	K8sComponentsUninstallationFailedReason = "K8sComponentsUninstallationFailed"
+
+	// HostAlreadyProvisionedReason indicates that the host already has
+	// Kubernetes node or control-plane files whose cluster CA does not match
+	// (or cannot be verified against) the assigned bootstrap secret. The agent
+	// refuses to re-bootstrap or reset the host.
+	HostAlreadyProvisionedReason = "HostAlreadyProvisioned"
 )
 
 // Conditions and Reasons defined on BYOMachine

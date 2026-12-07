@@ -205,13 +205,14 @@ func main() {
 		logger.Info("skip-installation flag set, skipping installer initialisation")
 	}
 	hostReconciler := &reconciler.HostReconciler{
-		Client:              k8sClient,
-		CmdRunner:           cloudinit.CmdRunner{},
-		FileWriter:          cloudinit.FileWriter{},
-		TemplateParser:      setupTemplateParser(),
-		Recorder:            mgr.GetEventRecorder("hostagent-controller"),
-		SkipK8sInstallation: skipInstallation,
-		UninstallScriptPath: reconciler.DefaultUninstallScriptPath,
+		Client:                  k8sClient,
+		CmdRunner:               cloudinit.CmdRunner{},
+		FileWriter:              cloudinit.FileWriter{},
+		TemplateParser:          setupTemplateParser(),
+		Recorder:                mgr.GetEventRecorder("hostagent-controller"),
+		SkipK8sInstallation:     skipInstallation,
+		UninstallScriptPath:     reconciler.DefaultUninstallScriptPath,
+		ProvisionedHostDetector: reconciler.DefaultProvisionedHostDetector(),
 	}
 	if err = hostReconciler.SetupWithManager(context.TODO(), mgr); err != nil {
 		logger.Error(err, "unable to create controller")
