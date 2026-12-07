@@ -28,7 +28,7 @@ Duration in seconds of the certificate that the agent requests for the host (def
 ```
 --label labelFlags       
 ```
-Labels to attach to the ByoHost CR in the form `labelname=labelVal` Eg: `--label site=apac --label cores=2`. The agent sets them only when it creates the ByoHost. The labels of Cluster API and BYOH, with the prefix `cluster.x-k8s.io/` or a subdomain of it, are not allowed.
+Deprecated and ignored. `ByoHost` resources are created by `ByoAdmission` during registration, and labels are managed by administrators (for example with `kubectl label byohost <name> role=worker`).
 ```
 --metricsbindaddress string
 ```
@@ -56,7 +56,7 @@ The agent installs the Kubernetes components like kubectl, kubeadm and kubelet t
 
 ### Bootstrapping a k8s node
 
-The agent uses `kubeadm init|join|reset` under the hood  to bootstrap and reset a k8s node.
+The agent uses `kubeadm init|join|reset` under the hood to bootstrap and reset a k8s node. When a host already has Kubernetes node or control-plane files (for example, after `clusterctl move`), the agent verifies the cluster CA SPKI SHA-256 hash in `/etc/kubernetes/kubelet.conf` against `spec.bootstrapSecret` before taking action: it adopts the node without re-bootstrapping on a match, and refuses with `HostAlreadyProvisioned` on a mismatch (see [Self-hosted management cluster](self_hosted.md)).
 
 Kubeadm requires **root access** on the host to boostrap a k8s node. Refer [GitHub issue](https://github.com/kubernetes/kubeadm/issues/57) for the discussion. Since, BYOH agent uses kubeadm for node bootstrap, it also requires root access.
 

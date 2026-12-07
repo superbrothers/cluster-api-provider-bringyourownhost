@@ -8,9 +8,10 @@ See [host registration and permissions](host_registration.md) for the full regis
 
 A Kubernetes **namespace** is the tenant boundary in the management cluster.
 
-- Each host authenticates as `byoh:host:<namespace>:<hostname>` in the group `byoh:hosts` and can only manage its own `ByoHost` and emit events in `<namespace>`.
+- Each host authenticates as `byoh:host:<namespace>:<hostname>` in the group `byoh:hosts`. `ByoAdmission` creates the host's `ByoHost` on initial registration and verifies that the `ByoHost` still exists before approving certificate renewal CSRs; the host itself can only read `ByoHost`s in `<namespace>`, update the status of its own `ByoHost`, and emit events in `<namespace>`.
 - `ByoMachine` selects only `ByoHost`s in its own namespace and resolves its `spec.installerRef` only in its own namespace.
 - While a `ByoHost` is attached to a `ByoMachine`, the host is granted `get` access only to that `ByoMachine`'s bootstrap and installation `Secret`s in the same namespace via a dedicated `Role` and `RoleBinding` (`byoh-secret-reader-<ByoMachine name>`).
+- `ValidatingAdmissionPolicy` `byoh-restrict-csr-creation` restricts `CertificateSigningRequest` creation by `byoh:hosts` and `system:bootstrappers:byoh` to the `kubernetes.io/kube-apiserver-client` signer and `client auth` usages.
 - Two tenants in different namespaces must not be able to read, modify, or interfere with each other's `ByoHost`s, `Secret`s, `Event`s, installer templates, or bootstrap tokens.
 
 ## Design invariants
@@ -48,11 +49,20 @@ The controller manager runs across all tenant namespaces. To minimize the blast 
 - `config/rbac/role.yaml` (`manager-role`) must not include `list`, `watch`, or `*` verbs on `secrets`, and must not include `*` wildcards on `infrastructure.cluster.x-k8s.io` resources or verbs.
 - Both constraints are verified by unit tests (`main_test.go` and `controllers/infrastructure/multitenancy_test.go`).
 
+### 5. Keep `ByoHost` creation in `ByoAdmission` and restrict host CSR creation
+
+Hosts must not be granted `create` (or `delete` or spec `update`) permission on `ByoHost`, so that deleting a `ByoHost` immediately prevents a removed or compromised host from recreating it or renewing its certificate.
+
+- `ByoAdmission` creates the `ByoHost` (when absent) and the per-host `RoleBinding` (`byohost-editor-<hostname>`) before approving an initial bootstrap CSR, and denies renewal CSRs when the `ByoHost` does not exist or is being deleted.
+- Both `config/rbac/byoh_byohost_editor_role.yaml` and `ByoHostValidator` (`apis/infrastructure/v1beta1/byohost_webhook.go`) reject `ByoHost` `create`, non-status `update`, and `delete` requests from `byoh:hosts`.
+- `config/rbac/csr_creation_policy.yaml` and `config/rbac/csr_creation_policy_binding.yaml` deploy the `ValidatingAdmissionPolicy` `byoh-restrict-csr-creation` so `byoh:hosts` and `system:bootstrappers:byoh` can only create CSRs with `signerName == 'kubernetes.io/kube-apiserver-client'` and `client auth` usages.
+
 ## Regression tests
 
-`controllers/infrastructure/multitenancy_test.go` verifies these invariants in envtest with two tenant namespaces (`tenant-a` and `tenant-b`):
+`controllers/infrastructure/multitenancy_test.go` and `controllers/infrastructure/byoadmission_controller_test.go` verify these invariants in envtest with two tenant namespaces (`tenant-a` and `tenant-b`):
 
-- A host registered in `tenant-a` (`byoh:host:tenant-a:host1`) receives `Forbidden` for `ByoHost` (`get`, `list`, `watch`, `update`, `patch`), `ByoHost/status` (`get`, `update`, `patch`), `Secret` (`get`, `list`, `watch`), and `events.k8s.io/Event` (`create`) in `tenant-b`.
+- A host registered in `tenant-a` (`byoh:host:tenant-a:host1`) receives `Forbidden` for `ByoHost` (`create`, `get`, `list`, `watch`, `update`, `patch`), `ByoHost/status` (`get`, `update`, `patch`), `Secret` (`get`, `list`, `watch`), and `events.k8s.io/Event` (`create`) in `tenant-b`, and cannot create `ByoHost`s in `tenant-a` either.
+- `ByoAdmission` creates `ByoHost` on initial registration, denies renewal CSRs once the `ByoHost` is deleted, and `ValidatingAdmissionPolicy` `byoh-restrict-csr-creation` rejects CSRs from `byoh:hosts` or `system:bootstrappers:byoh` that use other signers or usages.
 - A `ByoMachine` in `tenant-a` cannot resolve a `K8sInstallerConfigTemplate` that exists only in `tenant-b` (`NotFound`) and rejects disallowed `installerRef` kinds such as `Secret`.
 - Deleting a `BootstrapKubeconfig` in `tenant-a` deletes its `kube-system` bootstrap token `Secret` while leaving `tenant-b`'s token `Secret` intact.
 - `config/rbac/kustomization.yaml` contains only the allowlisted `ClusterRoleBinding` for `byoh:hosts` / `system:bootstrappers:byoh`, and `config/rbac/role.yaml` does not grant `secrets` `list`/`watch` or `infrastructure.cluster.x-k8s.io` wildcards.
