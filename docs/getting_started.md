@@ -188,9 +188,9 @@ If you are trying this on your own hosts, install the agent from the deb package
     ```shell
     sudo install -m 0600 bootstrap-kubeconfig-host1.conf /etc/byoh-hostagent/bootstrap-kubeconfig
     ```
-3. Set the flags of the agent in `BYOH_HOSTAGENT_ARGS` of `/etc/default/byoh-hostagent` with `sudoedit /etc/default/byoh-hostagent`. Set the label of the role of the host: `role=control-plane` for the control plane, and `role=worker` for the workers. The cluster templates select the hosts by this label. Register the host in the namespace of the cluster, as a ByoMachine selects only the ByoHosts in its own namespace: add `--namespace=<namespace>` when the cluster is not in `default`, with the BootstrapKubeconfig of the host in that namespace. See [BYOH agent](byoh_agent.md) for the flags.
+3. If the cluster is not in the `default` namespace, set `--namespace=<namespace>` in `BYOH_HOSTAGENT_ARGS` of `/etc/default/byoh-hostagent` with `sudoedit /etc/default/byoh-hostagent` (a ByoMachine selects only the ByoHosts in its own namespace, and the BootstrapKubeconfig must be in that namespace). See [BYOH agent](byoh_agent.md) for the flags.
     ```shell
-    BYOH_HOSTAGENT_ARGS="--label=role=control-plane"
+    BYOH_HOSTAGENT_ARGS="--namespace=default"
     ```
 4. Start the agent, and enable it to start at boot:
     ```shell
@@ -235,15 +235,15 @@ docker cp ~/bootstrap-kubeconfig-host$i.conf host$i:/bootstrap-kubeconfig.conf
 done
 ```
 
-Start host agent on each of the hosts from root user and keep it running. Label `host1` with `role=control-plane` and `host2` with `role=worker`, as the cluster templates select the hosts by the label of the role.
+Start host agent on each of the hosts from root user and keep it running.
 
 ```shell
 export HOST_NAME=host1
-docker exec -it $HOST_NAME sh -c "chmod +x byoh-hostagent && ./byoh-hostagent --bootstrap-kubeconfig bootstrap-kubeconfig.conf --label role=control-plane"
+docker exec -it $HOST_NAME sh -c "chmod +x byoh-hostagent && ./byoh-hostagent --bootstrap-kubeconfig bootstrap-kubeconfig.conf"
 
 # do the same for host2 in a separate tab
 export HOST_NAME=host2
-docker exec -it $HOST_NAME sh -c "chmod +x byoh-hostagent && ./byoh-hostagent --bootstrap-kubeconfig bootstrap-kubeconfig.conf --label role=worker"
+docker exec -it $HOST_NAME sh -c "chmod +x byoh-hostagent && ./byoh-hostagent --bootstrap-kubeconfig bootstrap-kubeconfig.conf"
 ```
 ---
 
@@ -251,6 +251,13 @@ You should be able to view your registered hosts using
 
 ```shell
 kubectl get byohosts
+```
+
+Label each registered `ByoHost` with its role so the cluster templates can select the hosts (`role=control-plane` for the control plane, `role=worker` for the workers):
+
+```shell
+kubectl label byohost host1 role=control-plane
+kubectl label byohost host2 role=worker
 ```
 
 ## Create workload cluster
@@ -339,7 +346,7 @@ Edit `/etc/default/byoh-hostagent`, and restart the agent:
 sudo systemctl restart byoh-hostagent
 ```
 
-The agent sets the labels of `--label` only when it creates the ByoHost, so changing them does not change the labels of a registered host.
+`ByoHost` labels are managed by administrators (for example with `kubectl label byohost <name> role=worker`); the `--label` flag of the agent is deprecated and ignored.
 
 ### Upgrading the agent
 

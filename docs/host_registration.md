@@ -169,7 +169,7 @@ A ByoMachine selects only the ByoHosts in its own namespace, so register the hos
 
 ### Restarting the agent
 
-When `~/.byoh/config` exists, the agent uses it and does not use the bootstrap kubeconfig. It registers the existing ByoHost again.
+When `~/.byoh/config` exists, the agent uses it and does not use the bootstrap kubeconfig. It reconnects to the existing ByoHost and updates its status.
 
 The identity in the certificate includes the namespace of `--namespace`, so the agent cannot register its host in another namespace with the same certificate: the ByoHost webhook rejects the ByoHost. To change `--namespace` of a registered host, register the host again.
 
@@ -192,7 +192,7 @@ The provider installs the following RBAC (`config/rbac`; the names get the prefi
 |---|---|---|
 | Bootstrap token of a BootstrapKubeconfig | `system:bootstrap:<token ID>` in `system:bootstrappers` and `system:bootstrappers:byoh` | CertificateSigningRequests: create, get, list and watch (`byoh-csr-creator-clusterrole`) |
 | Host | `byoh:host:<namespace>:<hostname>` in `byoh:hosts` | ByoHosts in its own namespace: get, list and watch; `byohosts/status`: get, update and patch; events (`events.k8s.io`): create and patch (`RoleBinding` `byohost-editor-<hostname>` referencing `ClusterRole` `byoh-byohost-editor-role`). CertificateSigningRequests: create, get, list and watch (`byoh-csr-creator-clusterrole`). While attached to a ByoMachine: get on only the bootstrap and installation Secrets of that ByoMachine in its namespace (`Role` and `RoleBinding` `byoh-secret-reader-<ByoMachine name>`) |
-| BYOH controller manager | the ServiceAccount `byoh-controller-manager` in `byoh-system` | `manager-role`, which includes all the verbs on Secrets in all namespaces, Roles and RoleBindings in all namespaces, the resources of BYOH, and the approval of the CSRs of the signer `kubernetes.io/kube-apiserver-client` |
+| BYOH controller manager | the ServiceAccount `byoh-controller-manager` in `byoh-system` | `manager-role`, which includes `get`, `create`, `update`, `patch`, and `delete` (without `list` or `watch`) on Secrets in all namespaces, Roles and RoleBindings in all namespaces, the resources of BYOH, and the approval of the CSRs of the signer `kubernetes.io/kube-apiserver-client` |
 
 ByoAdmission creates the ByoHost when approving the initial CSR, and an agent writes only the status of its own ByoHost (see [Host lifecycle](host_lifecycle.md#who-writes-each-field)). The ByoHost webhook checks the creation, the update and the deletion of ByoHosts, and the update of their status:
 

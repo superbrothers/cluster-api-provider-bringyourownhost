@@ -3,10 +3,10 @@ An installer controller is responsible to provide the installation and uninstall
 We provide a default installer ([K8sInstallerConfig](https://github.com/superbrothers/cluster-api-provider-bringyourownhost/blob/main/controllers/infrastructure/k8sinstallerconfig_controller.go#L58)) to install the supported upstream k8s.
 
 ## Default installer
-K8sInstallerConfig installs Kubernetes on the following OSes, on amd64 and arm64:
+K8sInstallerConfig selects the installer deterministically from `status.hostInfo.osID` and `status.hostInfo.osVersionID` (read from `ID` and `VERSION_ID` in `/etc/os-release`) and `status.hostInfo.architecture`. It installs Kubernetes on the following OSes, on amd64 and arm64:
 
-- Ubuntu 24.04
-- Ubuntu 26.04
+- Ubuntu 24.04 (`osID=ubuntu`, `osVersionID=24.04`)
+- Ubuntu 26.04 (`osID=ubuntu`, `osVersionID=26.04`)
 
 The install script:
 

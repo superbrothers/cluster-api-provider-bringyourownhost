@@ -154,7 +154,7 @@ The following variables are optional:
 - `CONTROL_PLANE_ENDPOINT_PORT`: the port of the control plane endpoint (default `6443`).
 - `CONTROL_PLANE_MAX_SURGE`: `maxSurge` of the rollout of the control plane (default `1`). Set it to `0` to update the control plane without a spare host, which needs 3 or more control plane machines.
 
-The ByoMachineTemplates of the ClusterClass select the hosts by the label `role`: `role=control-plane` for the control plane, and `role=worker` for the workers. Start the agents with `--label role=control-plane` or `--label role=worker`.
+The ByoMachineTemplates of the ClusterClass select the hosts by the label `role`: `role=control-plane` for the control plane, and `role=worker` for the workers. After the hosts register, label their `ByoHost` resources as an administrator with `kubectl label byohost <name> role=control-plane` or `kubectl label byohost <name> role=worker`.
 
 Also set feature flag for ClusterClass:
 
