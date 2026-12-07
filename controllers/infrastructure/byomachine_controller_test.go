@@ -24,6 +24,7 @@ import (
 	"k8s.io/utils/ptr"
 	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	clusterctlv1 "sigs.k8s.io/cluster-api/cmd/clusterctl/api/v1alpha3"
 	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/cluster-api/util/annotations"
 	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
@@ -146,13 +147,22 @@ var _ = Describe("Controllers/ByomachineController", func() {
 				Expect(k8sClientUncached.Delete(ctx, byoHost)).ToNot(HaveOccurred())
 			})
 
-			It("should not return error when node.Spec.ProviderID is with correct value", func() {
+			It("should not overwrite node.Spec.ProviderID when it is already set with correct value", func() {
+				existingProviderID := fmt.Sprintf("%s%s/%s", controllers.ProviderIDPrefix, byoHost.Name, util.RandomString(controllers.ProviderIDSuffixLength))
 				node = builder.Node(defaultNamespace, byoHost.Name).
-					WithProviderID(fmt.Sprintf("%s%s/%s", controllers.ProviderIDPrefix, byoHost.Name, util.RandomString(controllers.ProviderIDSuffixLength))).
+					WithProviderID(existingProviderID).
 					Build()
 				Expect(clientFake.Create(ctx, node)).Should(Succeed())
 				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
 				Expect(err).ToNot(HaveOccurred())
+
+				updatedNode := &corev1.Node{}
+				Expect(clientFake.Get(ctx, client.ObjectKeyFromObject(node), updatedNode)).Should(Succeed())
+				Expect(updatedNode.Spec.ProviderID).To(Equal(existingProviderID))
+
+				updatedByoMachine := &infrastructurev1beta1.ByoMachine{}
+				Expect(k8sClientUncached.Get(ctx, byoMachineLookupKey, updatedByoMachine)).Should(Succeed())
+				Expect(updatedByoMachine.Spec.ProviderID).To(Equal(existingProviderID))
 			})
 
 			It("should return error when node.Spec.ProviderID has stale value", func() {
@@ -463,6 +473,32 @@ var _ = Describe("Controllers/ByomachineController", func() {
 
 						err = k8sClientUncached.Get(ctx, byoMachineLookupKey, &infrastructurev1beta1.ByoMachine{})
 						Expect(err).To(MatchError(fmt.Sprintf("byomachines.infrastructure.cluster.x-k8s.io %q not found", byoMachineLookupKey.Name)))
+					})
+
+					It("should remove the finalizer without requesting a host reset when deleted for clusterctl move", func() {
+						ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
+						Expect(err).ShouldNot(HaveOccurred())
+						if byoMachine.Annotations == nil {
+							byoMachine.Annotations = map[string]string{}
+						}
+						byoMachine.Annotations[clusterctlv1.DeleteForMoveAnnotation] = ""
+						Expect(ph.Patch(ctx, byoMachine, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
+						WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
+							_, ok := object.(*infrastructurev1beta1.ByoMachine).Annotations[clusterctlv1.DeleteForMoveAnnotation]
+							return ok
+						})
+
+						res, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+						Expect(err).NotTo(HaveOccurred())
+						Expect(res.IsZero()).To(BeTrue())
+
+						updatedByoHost := &infrastructurev1beta1.ByoHost{}
+						Expect(k8sClientUncached.Get(ctx, byoHostLookupKey, updatedByoHost)).Should(Succeed())
+						Expect(updatedByoHost.Spec.ResetRequested).To(BeFalse())
+						Expect(updatedByoHost.Spec.ByoMachineRef).To(Equal(&infrastructurev1beta1.ByoMachineReference{Name: byoMachine.Name, UID: byoMachine.UID}))
+
+						err = k8sClientUncached.Get(ctx, byoMachineLookupKey, &infrastructurev1beta1.ByoMachine{})
+						Expect(apierrors.IsNotFound(err)).To(BeTrue())
 					})
 				})
 
@@ -849,6 +885,92 @@ var _ = Describe("Controllers/ByomachineController", func() {
 				Expect(k8sClientUncached.Get(ctx, client.ObjectKeyFromObject(byoHost), untouchedHost)).Should(Succeed())
 				Expect(untouchedHost.Spec.ByoMachineRef.UID).To(Equal(types.UID("uid-of-an-earlier-byomachine")))
 				Expect(untouchedHost.Spec.ResetRequested).To(BeTrue())
+			})
+		})
+
+		Context("When ByoMachine already has spec.providerID after clusterctl move", func() {
+			var (
+				movedHost *infrastructurev1beta1.ByoHost
+				spareHost *infrastructurev1beta1.ByoHost
+			)
+
+			BeforeEach(func() {
+				movedHost = builder.ByoHost(defaultNamespace, "moved-host").Build()
+				movedHost.Spec.ByoMachineRef = &infrastructurev1beta1.ByoMachineReference{
+					Name: byoMachine.Name,
+					UID:  "uid-before-move",
+				}
+				movedHost.Spec.BootstrapSecret = &infrastructurev1beta1.SecretReference{Name: fakeBootstrapSecret}
+				Expect(k8sClientUncached.Create(ctx, movedHost)).Should(Succeed())
+				DeferCleanup(func() {
+					Expect(k8sClientUncached.Delete(ctx, movedHost)).Should(Succeed())
+				})
+
+				spareHost = builder.ByoHost(defaultNamespace, "spare-host-after-move").Build()
+				Expect(k8sClientUncached.Create(ctx, spareHost)).Should(Succeed())
+				DeferCleanup(func() {
+					Expect(k8sClientUncached.Delete(ctx, spareHost)).Should(Succeed())
+				})
+
+				WaitForObjectsToBePopulatedInCache(movedHost, spareHost)
+			})
+
+			It("should reattach the original ByoHost with the new UID and leave free hosts unattached", func() {
+				providerID := fmt.Sprintf("%s%s/%s", controllers.ProviderIDPrefix, movedHost.Name, "abc123")
+				node = builder.Node(defaultNamespace, movedHost.Name).
+					WithProviderID(providerID).
+					Build()
+				Expect(clientFake.Create(ctx, node)).Should(Succeed())
+
+				ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
+				Expect(err).ShouldNot(HaveOccurred())
+				byoMachine.Spec.ProviderID = providerID
+				Expect(ph.Patch(ctx, byoMachine, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
+				WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
+					return object.(*infrastructurev1beta1.ByoMachine).Spec.ProviderID == providerID
+				})
+
+				_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+				Expect(err).NotTo(HaveOccurred())
+
+				reattachedHost := &infrastructurev1beta1.ByoHost{}
+				Expect(k8sClientUncached.Get(ctx, client.ObjectKeyFromObject(movedHost), reattachedHost)).Should(Succeed())
+				Expect(reattachedHost.Spec.ByoMachineRef).To(Equal(&infrastructurev1beta1.ByoMachineReference{
+					Name: byoMachine.Name,
+					UID:  byoMachine.UID,
+				}))
+
+				untouchedSpareHost := &infrastructurev1beta1.ByoHost{}
+				Expect(k8sClientUncached.Get(ctx, client.ObjectKeyFromObject(spareHost), untouchedSpareHost)).Should(Succeed())
+				Expect(untouchedSpareHost.Spec.ByoMachineRef).To(BeNil())
+
+				updatedByoMachine := &infrastructurev1beta1.ByoMachine{}
+				Expect(k8sClientUncached.Get(ctx, byoMachineLookupKey, updatedByoMachine)).Should(Succeed())
+				Expect(updatedByoMachine.Spec.ProviderID).To(Equal(providerID))
+				Expect(updatedByoMachine.Status.Ready).To(BeTrue())
+
+				updatedNode := &corev1.Node{}
+				Expect(clientFake.Get(ctx, client.ObjectKeyFromObject(node), updatedNode)).Should(Succeed())
+				Expect(updatedNode.Spec.ProviderID).To(Equal(providerID))
+			})
+
+			It("should not attach a free host when the referenced ByoHost is not found", func() {
+				providerID := fmt.Sprintf("%s%s/%s", controllers.ProviderIDPrefix, "missing-moved-host", "abc123")
+				ph, err := v1beta1patch.NewHelper(byoMachine, k8sClientUncached)
+				Expect(err).ShouldNot(HaveOccurred())
+				byoMachine.Spec.ProviderID = providerID
+				Expect(ph.Patch(ctx, byoMachine, v1beta1patch.WithStatusObservedGeneration{})).Should(Succeed())
+				WaitForObjectToBeUpdatedInCache(byoMachine, func(object client.Object) bool {
+					return object.(*infrastructurev1beta1.ByoMachine).Spec.ProviderID == providerID
+				})
+
+				res, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res.RequeueAfter).To(Equal(reconciler.RequeuePeriod))
+
+				untouchedSpareHost := &infrastructurev1beta1.ByoHost{}
+				Expect(k8sClientUncached.Get(ctx, client.ObjectKeyFromObject(spareHost), untouchedSpareHost)).Should(Succeed())
+				Expect(untouchedSpareHost.Spec.ByoMachineRef).To(BeNil())
 			})
 		})
 

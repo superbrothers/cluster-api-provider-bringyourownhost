@@ -1,0 +1,7 @@
+# The following patch adds the clusterctl move label to the K8sInstallerConfigTemplate CRD
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: k8sinstallerconfigtemplates.infrastructure.cluster.x-k8s.io
+  labels:
+    clusterctl.cluster.x-k8s.io/move: ""

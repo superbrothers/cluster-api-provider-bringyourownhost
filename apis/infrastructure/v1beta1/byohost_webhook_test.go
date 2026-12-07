@@ -14,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	clusterctlv1 "sigs.k8s.io/cluster-api/cmd/clusterctl/api/v1alpha3"
 	v1beta1patch "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -141,6 +142,36 @@ var _ = Describe("ByohostWebhook", func() {
 			attach(byoHost)
 			err := k8sClient.Delete(ctx, byoHost)
 			Expect(err).To(MatchError(denied("cannot delete ByoHost host1 while it is attached to ByoMachine byomachine1 (spec.byoMachineRef)")))
+		})
+
+		It("should allow the request when the ByoHost is attached to a ByoMachine and has the delete-for-move annotation", func() {
+			attach(byoHost)
+			ph, err := v1beta1patch.NewHelper(byoHost, k8sClient)
+			Expect(err).NotTo(HaveOccurred())
+			byoHost.Annotations = map[string]string{clusterctlv1.DeleteForMoveAnnotation: ""}
+			Expect(ph.Patch(ctx, byoHost)).To(Succeed())
+
+			Expect(k8sClient.Delete(ctx, byoHost)).To(Succeed())
+		})
+
+		It("should reject the request from an agent even when the ByoHost has the delete-for-move annotation", func() {
+			host3 := newByoHost("host3")
+			Expect(k8sClient.Create(ctx, host3)).To(Succeed())
+			DeferCleanup(deleteByoHost, host3)
+			attach(host3)
+			ph, err := v1beta1patch.NewHelper(host3, k8sClient)
+			Expect(err).NotTo(HaveOccurred())
+			host3.Annotations = map[string]string{clusterctlv1.DeleteForMoveAnnotation: ""}
+			Expect(ph.Patch(ctx, host3)).To(Succeed())
+			grantToHost3("delete")
+
+			Eventually(func() string {
+				err := Host3K8sClient.Delete(ctx, host3)
+				if err == nil {
+					return ""
+				}
+				return err.Error()
+			}).Should(Equal(denied("byoh:host:default:host3 cannot delete ByoHost default/host3: a member of byoh:hosts cannot delete ByoHosts")))
 		})
 	})
 

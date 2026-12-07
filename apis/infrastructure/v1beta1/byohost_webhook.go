@@ -12,6 +12,7 @@ import (
 
 	v1 "k8s.io/api/admission/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	clusterctlv1 "sigs.k8s.io/cluster-api/cmd/clusterctl/api/v1alpha3"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
@@ -163,10 +164,14 @@ func (v *ByoHostValidator) handleDelete(req *admission.Request) admission.Respon
 	if isHost(req) {
 		return admission.Denied(fmt.Sprintf("%s cannot delete ByoHost %s/%s: a member of %s cannot delete ByoHosts", req.UserInfo.Username, byoHost.Namespace, byoHost.Name, HostsGroup))
 	}
-	// A ByoHost in use is never deleted: its host has not been reset, and the
-	// agent would register the host again as a free ByoHost when it restarts.
+	// A ByoHost in use is never deleted unless clusterctl is deleting it from
+	// the source management cluster after moving it: its host has not been
+	// reset, and the agent would register the host again as a free ByoHost when
+	// it restarts.
 	if byoHost.Spec.ByoMachineRef != nil {
-		return admission.Denied(fmt.Sprintf("cannot delete ByoHost %s while it is attached to ByoMachine %s (spec.byoMachineRef)", byoHost.Name, byoHost.Spec.ByoMachineRef.Name))
+		if _, ok := byoHost.Annotations[clusterctlv1.DeleteForMoveAnnotation]; !ok {
+			return admission.Denied(fmt.Sprintf("cannot delete ByoHost %s while it is attached to ByoMachine %s (spec.byoMachineRef)", byoHost.Name, byoHost.Spec.ByoMachineRef.Name))
+		}
 	}
 	return admission.Allowed("")
 }
