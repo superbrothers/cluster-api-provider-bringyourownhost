@@ -345,6 +345,10 @@ func verifySelfHostedDay2Scale(
 		WaitForMachineDeployments: e2eConfig.GetIntervals(specName, "wait-worker-nodes"),
 	})
 
+	// Load the local controller image into the newly joined worker so that if scale-down drains
+	// the node currently running byoh-controller-manager, it can reschedule here without ImagePullBackOff.
+	hosts.LoadImageIntoHosts(ctx, controllerImage(), []string{spareWorkerName})
+
 	scaleDownReplicas := int32(workerCount) //nolint:gosec
 	framework.ScaleAndWaitMachineDeployment(ctx, framework.ScaleAndWaitMachineDeploymentInput{
 		ClusterProxy:              workloadProxy,
