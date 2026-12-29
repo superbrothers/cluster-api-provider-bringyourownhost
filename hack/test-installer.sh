@@ -171,9 +171,13 @@ for version in "${VERSIONS[@]}"; do
     fi
     [ "$(on_host kubeadm version -o short)" = "${version}" ] || fail "kubeadm is not ${version}"
     [ "$(on_host kubelet --version)" = "Kubernetes ${version}" ] || fail "kubelet is not ${version}"
-    on_host kubectl version --client | grep -qxF "Client Version: ${version}" || fail "kubectl is not ${version}"
+    # Capture the output before grepping, as `grep -q` closes the pipe on the
+    # first match and can fail the pipeline with SIGPIPE under pipefail.
+    kubectl_version=$(on_host kubectl version --client) || fail "kubectl is not ${version}"
+    grep -qxF "Client Version: ${version}" <<<"${kubectl_version}" || fail "kubectl is not ${version}"
+    held_packages=$(on_host apt-mark showhold) || fail "apt-mark showhold failed"
     for pkg in kubelet kubeadm kubectl; do
-        on_host apt-mark showhold | grep -qx "${pkg}" || fail "${pkg} is not held"
+        grep -qx "${pkg}" <<<"${held_packages}" || fail "${pkg} is not held"
     done
     [ "$(on_host /usr/local/bin/containerd --version | awk '{print $3}')" = "v${containerd_version}" ] ||
         fail "containerd is not ${containerd_version}"
