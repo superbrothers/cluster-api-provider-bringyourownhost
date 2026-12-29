@@ -106,4 +106,12 @@ var _ = Describe("Byohost Installer Tests", func() {
 		Expect(err).ShouldNot(HaveOccurred())
 		Expect(i.Install()).To(ContainSubstring("ExecStart=/usr/local/bin/containerd\n"))
 	})
+
+	It("falls back to ctr and cleans up CNI netns on uninstall", func() {
+		i, err := installer.NewInstaller("ubuntu", "26.04", "amd64", "v1.36.6", nil)
+		Expect(err).ShouldNot(HaveOccurred())
+		Expect(i.Uninstall()).To(ContainSubstring("crictl_cmd --timeout 10s rmp --all --force || true"))
+		Expect(i.Uninstall()).To(ContainSubstring("/usr/local/bin/ctr --address /run/containerd/containerd.sock --namespace k8s.io"))
+		Expect(i.Uninstall()).To(ContainSubstring("rm -f /run/netns/cni-*"))
+	})
 })

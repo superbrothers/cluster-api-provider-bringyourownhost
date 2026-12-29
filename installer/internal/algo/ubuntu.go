@@ -250,10 +250,26 @@ apt_get() {
 crictl_cmd() {
 	crictl --runtime-endpoint unix:///run/containerd/containerd.sock "$@"
 }
+ctr_cmd() {
+	/usr/local/bin/ctr --address /run/containerd/containerd.sock --namespace k8s.io "$@"
+}
 systemctl start containerd
-crictl_cmd rmp --all --force
+# Try CRI removal first with a bounded timeout so healthy CNI plugins can run
+# CNI DEL cleanly. If a daemon-based CNI was stopped during kubeadm reset,
+# crictl rmp can hang or fail; fall back to ctr to terminate remaining tasks
+# and containers directly without invoking CNI.
+crictl_cmd --timeout 10s rmp --all --force || true
 if [ -n "$(crictl_cmd pods --quiet)" ] || [ -n "$(crictl_cmd ps --all --quiet)" ]; then
-	echo "Some pods or containers are left after removing all the pods." >&2
+	for task in $(ctr_cmd tasks list --quiet); do
+		ctr_cmd tasks kill --all --signal SIGKILL "${task}" || true
+		ctr_cmd tasks delete --force "${task}" || true
+	done
+	for container in $(ctr_cmd containers list --quiet); do
+		ctr_cmd containers delete "${container}" || true
+	done
+fi
+if [ -n "$(ctr_cmd tasks list --quiet)" ] || [ -n "$(ctr_cmd containers list --quiet)" ]; then
+	echo "Some containerd tasks or containers are left after removing all the pods." >&2
 	exit 1
 fi
 systemctl stop containerd
@@ -287,11 +303,12 @@ if [ "$(head -n 1 /etc/containerd/config.toml 2>/dev/null)" = '{{.GeneratedMarke
 fi
 # Keep the directories when the host has its own files in them.
 rmdir /etc/containerd/conf.d /etc/containerd 2>/dev/null || true
-# Unmount what containerd left, from the deepest one, before removing its data.
-for mount in $(findmnt --raw --noheadings --output TARGET | grep -E '^/(run|var/lib)/containerd(/|$)' | sort -r || true); do
+# Unmount what containerd and CNI left, from the deepest one, before removing their data.
+for mount in $(findmnt --raw --noheadings --output TARGET | grep -E '^/(run|var/lib)/containerd(/|$)|^/run/netns/cni-' | sort -r || true); do
 	umount "${mount}"
 done
 rm -rf /var/lib/containerd /run/containerd /opt/containerd
+rm -f /run/netns/cni-*
 
 ## remove the kernel modules and the kernel parameters from the boot
 rm -f /etc/modules-load.d/byoh-k8s.conf /etc/sysctl.d/99-byoh-k8s.conf

@@ -167,7 +167,6 @@ for version in "${VERSIONS[@]}"; do
         # The agent runs the script again when it fails on the way, and on a
         # reused host.
         run_script "${install}" || fail "the install script failed when it ran again"
-        first=false
     fi
     [ "$(on_host kubeadm version -o short)" = "${version}" ] || fail "kubeadm is not ${version}"
     [ "$(on_host kubelet --version)" = "Kubernetes ${version}" ] || fail "kubelet is not ${version}"
@@ -215,7 +214,56 @@ EOF
     echo "--- ${version}: kubeadm reset and uninstall"
     on_host kubeadm reset --force >"${WORK}/kubeadm-reset.log" 2>&1 ||
         { cat "${WORK}/kubeadm-reset.log" >&2; fail "kubeadm reset failed"; }
+    if ${first}; then
+        # Simulate a pod left behind when a daemon-based CNI (such as Cilium)
+        # has been stopped during kubeadm reset and CNI DEL hangs.
+        on_host mkdir -p /opt/cni/bin /etc/cni/net.d
+        write_on_host /opt/cni/bin/byoh-hang <<'EOF'
+#!/bin/sh
+case "${CNI_COMMAND:-}" in
+    ADD)
+        printf '{"cniVersion":"1.0.0","interfaces":[{"name":"%s","sandbox":"%s"}],"ips":[{"interface":0,"address":"10.244.0.2/24"}]}\n' "${CNI_IFNAME:-eth0}" "${CNI_NETNS:-}"
+        ;;
+    DEL)
+        exec sleep 30
+        ;;
+esac
+EOF
+        on_host chmod 755 /opt/cni/bin/byoh-hang
+        write_on_host /etc/cni/net.d/00-byoh-hang.conflist <<'EOF'
+{
+  "cniVersion": "1.0.0",
+  "name": "byoh-hang",
+  "plugins": [
+    {
+      "type": "byoh-hang"
+    }
+  ]
+}
+EOF
+        write_on_host /tmp/byoh-hang-pod.json <<'EOF'
+{
+  "metadata": {
+    "name": "byoh-hang",
+    "namespace": "default",
+    "uid": "byoh-hang-uid"
+  },
+  "linux": {
+    "cgroup_parent": "/system.slice"
+  }
+}
+EOF
+        on_host systemctl restart containerd
+        on_host crictl --timeout 60s runp /tmp/byoh-hang-pod.json >/dev/null || fail "failed to start test pod with hanging CNI"
+        on_host pgrep -x 'containerd-shim.*' >/dev/null || fail "containerd-shim is not running for test pod"
+        mounts=$(on_host findmnt --raw --noheadings --output TARGET) || fail "findmnt failed"
+        grep -q '^/run/netns/cni-' <<<"${mounts}" || fail "CNI netns mount is not present for test pod"
+    fi
     run_script "${uninstall}" || fail "the uninstall script failed"
+    if ${first}; then
+        on_host rm -f /opt/cni/bin/byoh-hang /etc/cni/net.d/00-byoh-hang.conflist /tmp/byoh-hang-pod.json
+        first=false
+    fi
     for pkg in kubelet kubeadm kubectl kubernetes-cni cri-tools; do
         ! is_installed "${pkg}" || fail "${pkg} is left"
     done
@@ -225,6 +273,9 @@ EOF
         /etc/modules-load.d/byoh-k8s.conf /etc/sysctl.d/99-byoh-k8s.conf; do
         ! on_host test -e "${path}" || fail "${path} is left"
     done
+    mounts=$(on_host findmnt --raw --noheadings --output TARGET) || fail "findmnt failed"
+    ! grep -q '^/run/netns/cni-' <<<"${mounts}" || fail "a CNI netns mount is left"
+    ! on_host sh -c 'ls /run/netns/cni-* >/dev/null 2>&1' || fail "a CNI netns file is left"
     ! on_host pgrep -x 'containerd|containerd-shim.*|kubelet' >/dev/null || fail "a process of containerd or the kubelet is left"
     pass "removed"
 done
