@@ -29,7 +29,7 @@ spec:
     spec:
       # The defaults.
       kubernetesRepository: https://pkgs.k8s.io/core:/stable:
-      containerdVersion: 2.3.7
+      containerdVersion: 2.3.9
       containerdReleaseURL: https://github.com/containerd/containerd/releases/download
       runcVersion: 1.5.2
       runcReleaseURL: https://github.com/opencontainers/runc/releases/download

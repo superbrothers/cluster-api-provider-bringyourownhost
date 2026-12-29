@@ -52,7 +52,7 @@ var _ = Describe("Byohost Installer Tests", func() {
 			_, err := installer.NewInstaller("ubuntu", "26.04", "amd64", "v1.36.6", &opts)
 			Expect(err).To(MatchError(installer.ErrInvalidVersion))
 		},
-		Entry("containerd with v", installer.Options{ContainerdVersion: "v2.3.7"}),
+		Entry("containerd with v", installer.Options{ContainerdVersion: "v2.3.9"}),
 		Entry("containerd without the patch", installer.Options{ContainerdVersion: "2.3"}),
 		Entry("runc with a quote", installer.Options{RuncVersion: "1.5.2'"}),
 	)
