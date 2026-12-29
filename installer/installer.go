@@ -42,7 +42,7 @@ const (
 	// an LTS release that supports the Kubernetes versions in the README. When
 	// it changes, run `make update-containerd-service` to update the systemd
 	// unit of containerd, and update the tested versions in the README.
-	DefaultContainerdVersion = "2.3.7"
+	DefaultContainerdVersion = "2.3.9"
 	// DefaultContainerdReleaseURL is the base URL of the containerd releases.
 	DefaultContainerdReleaseURL = "https://github.com/containerd/containerd/releases/download"
 	// DefaultRuncVersion is the version of runc to install, which
@@ -69,7 +69,7 @@ type Options struct {
 	// KubernetesRepository is the base URL of the apt repositories for each
 	// minor version of Kubernetes.
 	KubernetesRepository string
-	// ContainerdVersion is the version of containerd, such as "2.3.7".
+	// ContainerdVersion is the version of containerd, such as "2.3.9".
 	ContainerdVersion string
 	// ContainerdReleaseURL is the base URL of the containerd releases, which
 	// has the same layout as the releases on GitHub.
