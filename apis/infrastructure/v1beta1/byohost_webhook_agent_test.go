@@ -57,6 +57,7 @@ var _ = Describe("ByohostWebhook with the agent", func() {
 	BeforeEach(func() {
 		ctx = context.Background()
 		cmdRunner = &cloudinitfakes.FakeICmdRunner{}
+		hostRootDir := GinkgoT().TempDir()
 		uninstallScriptPath = filepath.Join(GinkgoT().TempDir(), "uninstall.sh")
 		hostReconciler = &reconciler.HostReconciler{
 			Client:                  ValidUserK8sClient,
@@ -65,7 +66,8 @@ var _ = Describe("ByohostWebhook with the agent", func() {
 			TemplateParser:          &cloudinitfakes.FakeITemplateParser{},
 			Recorder:                events.NewFakeRecorder(100),
 			UninstallScriptPath:     uninstallScriptPath,
-			ProvisionedHostDetector: reconciler.NewProvisionedHostDetectorWithRoot(GinkgoT().TempDir()),
+			EtcdDataDir:             filepath.Join(hostRootDir, "var", "lib", "etcd"),
+			ProvisionedHostDetector: reconciler.NewProvisionedHostDetectorWithRoot(hostRootDir),
 		}
 		registrar = &registration.HostRegistrar{K8sClient: ValidUserK8sClient}
 

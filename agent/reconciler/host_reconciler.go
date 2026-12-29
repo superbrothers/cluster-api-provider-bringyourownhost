@@ -42,6 +42,9 @@ type HostReconciler struct {
 	// resets the host. The file exists only while the components that the
 	// agent has installed are on the host.
 	UninstallScriptPath string
+	// EtcdDataDir is the directory where kubeadm stores etcd data. When empty,
+	// DefaultEtcdDataDir is used.
+	EtcdDataDir string
 	// ProvisionedHostDetector detects whether the host is already provisioned
 	// as a Kubernetes node and verifies its cluster CA hash against the
 	// bootstrap secret. When nil, DefaultProvisionedHostDetector() is used.
@@ -56,6 +59,9 @@ const (
 	// agent, in its working directory (/var/lib/byoh-hostagent with the
 	// package).
 	DefaultUninstallScriptPath = "uninstall.sh"
+	// DefaultEtcdDataDir is the default directory where kubeadm stores etcd
+	// data.
+	DefaultEtcdDataDir = "/var/lib/etcd"
 	// uninstallScriptMode is the mode of the file of the uninstall script,
 	// which only the agent reads.
 	uninstallScriptMode = 0o600
@@ -397,6 +403,13 @@ func (r *HostReconciler) cleank8sdirectories(ctx context.Context) error {
 	return nil
 }
 
+func (r *HostReconciler) etcdDataDir() string {
+	if r.EtcdDataDir != "" {
+		return r.EtcdDataDir
+	}
+	return DefaultEtcdDataDir
+}
+
 func (r *HostReconciler) resetNode(ctx context.Context, byoHost *infrastructurev1beta1.ByoHost) error {
 	logger := ctrl.LoggerFrom(ctx)
 	logger.Info("Running kubeadm reset")
@@ -405,6 +418,14 @@ func (r *HostReconciler) resetNode(ctx context.Context, byoHost *infrastructurev
 	if err != nil {
 		r.Recorder.Eventf(byoHost, nil, corev1.EventTypeWarning, "ResetK8sNodeFailed", "ResetK8sNode", "k8s Node Reset failed")
 		return errors.Wrapf(err, "failed to exec kubeadm reset")
+	}
+	// kubeadm reset removes /var/lib/etcd before stopping static-pod
+	// containers, so the etcd container can recreate /var/lib/etcd/member
+	// before exiting. Remove it again after kubeadm reset finishes.
+	etcdDataDir := r.etcdDataDir()
+	if err := os.RemoveAll(etcdDataDir); err != nil {
+		r.Recorder.Eventf(byoHost, nil, corev1.EventTypeWarning, "ResetK8sNodeFailed", "ResetK8sNode", "k8s Node Reset failed")
+		return errors.Wrapf(err, "failed to remove etcd data directory %s", etcdDataDir)
 	}
 	logger.Info("Kubernetes Node reset completed")
 	r.Recorder.Eventf(byoHost, nil, corev1.EventTypeNormal, "ResetK8sNodeSucceeded", "ResetK8sNode", "k8s Node Reset completed")
