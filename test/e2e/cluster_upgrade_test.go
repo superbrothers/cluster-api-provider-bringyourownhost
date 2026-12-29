@@ -100,7 +100,7 @@ var _ = Describe("Cluster upgrade test without spare hosts [K8s-upgrade]", func(
 
 		// Record the machines, to check that the upgrade replaces all of them.
 		// The nodes are named after the hosts.
-		oldMachines := machineNodes(ctx, clusterResources.Cluster)
+		oldMachines := machineNodes(ctx, clusterResources.Cluster, e2eConfig.GetIntervals(specName, "wait-nodes-ready"))
 		Expect(slices.Collect(maps.Values(oldMachines))).To(ConsistOf(hostNames))
 
 		// The etcd and CoreDNS image tags are left empty, so that kubeadm
@@ -153,7 +153,7 @@ var _ = Describe("Cluster upgrade test without spare hosts [K8s-upgrade]", func(
 		// There are no spare hosts, so the new machines are on the hosts of the
 		// old ones.
 		By("Checking that the new machines reuse the hosts of the old ones")
-		newMachines := machineNodes(ctx, clusterResources.Cluster)
+		newMachines := machineNodes(ctx, clusterResources.Cluster, e2eConfig.GetIntervals(specName, "wait-nodes-ready"))
 		for name := range newMachines {
 			Expect(oldMachines).NotTo(HaveKey(name), "the machine %s has not been replaced", name)
 		}
@@ -173,19 +173,24 @@ var _ = Describe("Cluster upgrade test without spare hosts [K8s-upgrade]", func(
 	})
 })
 
-// machineNodes returns the names of the nodes of the machines of the cluster
-// by the names of the machines.
-func machineNodes(ctx context.Context, cluster *clusterv1.Cluster) map[string]string {
-	machines := framework.GetMachinesByCluster(ctx, framework.GetMachinesByClusterInput{
-		Lister:      bootstrapClusterProxy.GetClient(),
-		ClusterName: cluster.Name,
-		Namespace:   cluster.Namespace,
-	})
-	nodes := make(map[string]string, len(machines))
-	for i := range machines {
-		m := &machines[i]
-		Expect(m.Status.NodeRef.IsDefined()).To(BeTrue(), "the machine %s has no node", m.Name)
-		nodes[m.Name] = m.Status.NodeRef.Name
-	}
+// machineNodes waits until every machine of the cluster has a NodeRef and
+// returns the names of the nodes by the names of the machines.
+func machineNodes(ctx context.Context, cluster *clusterv1.Cluster, intervals []any) map[string]string {
+	var nodes map[string]string
+	Eventually(func(g Gomega) {
+		machines := framework.GetMachinesByCluster(ctx, framework.GetMachinesByClusterInput{
+			Lister:      bootstrapClusterProxy.GetClient(),
+			ClusterName: cluster.Name,
+			Namespace:   cluster.Namespace,
+		})
+		g.Expect(machines).NotTo(BeEmpty(), "the cluster %s has no machines", cluster.Name)
+		current := make(map[string]string, len(machines))
+		for i := range machines {
+			m := &machines[i]
+			g.Expect(m.Status.NodeRef.IsDefined()).To(BeTrue(), "the machine %s has no node", m.Name)
+			current[m.Name] = m.Status.NodeRef.Name
+		}
+		nodes = current
+	}, intervals...).Should(Succeed())
 	return nodes
 }
