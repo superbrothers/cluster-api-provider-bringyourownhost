@@ -212,6 +212,7 @@ func main() {
 		Recorder:                mgr.GetEventRecorder("hostagent-controller"),
 		SkipK8sInstallation:     skipInstallation,
 		UninstallScriptPath:     reconciler.DefaultUninstallScriptPath,
+		EtcdDataDir:             reconciler.DefaultEtcdDataDir,
 		ProvisionedHostDetector: reconciler.DefaultProvisionedHostDetector(),
 	}
 	if err = hostReconciler.SetupWithManager(context.TODO(), mgr); err != nil {

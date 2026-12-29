@@ -321,7 +321,8 @@ var _ = Describe("Provisioned Host Adoption and Safety Guard", func() {
 		localFileWriter = &cloudinitfakes.FakeIFileWriter{}
 		localTemplateParser = &cloudinitfakes.FakeITemplateParser{}
 		recorder = events.NewFakeRecorder(32)
-		detector = reconciler.NewProvisionedHostDetectorWithRoot(GinkgoT().TempDir())
+		hostRootDir := GinkgoT().TempDir()
+		detector = reconciler.NewProvisionedHostDetectorWithRoot(hostRootDir)
 
 		localReconciler = &reconciler.HostReconciler{
 			Client:                  k8sClient,
@@ -331,6 +332,7 @@ var _ = Describe("Provisioned Host Adoption and Safety Guard", func() {
 			Recorder:                recorder,
 			SkipK8sInstallation:     false,
 			UninstallScriptPath:     filepath.Join(GinkgoT().TempDir(), "uninstall.sh"),
+			EtcdDataDir:             filepath.Join(hostRootDir, "var", "lib", "etcd"),
 			ProvisionedHostDetector: detector,
 		}
 

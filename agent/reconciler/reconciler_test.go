@@ -42,6 +42,7 @@ var _ = Describe("Byohost Agent Tests", func() {
 		recorder            *events.FakeRecorder
 		uninstallScript     string
 		uninstallScriptPath string
+		hostRootDir         string
 	)
 
 	BeforeEach(func() {
@@ -49,6 +50,7 @@ var _ = Describe("Byohost Agent Tests", func() {
 		fakeFileWriter = &cloudinitfakes.FakeIFileWriter{}
 		fakeTemplateParser = &cloudinitfakes.FakeITemplateParser{}
 		recorder = events.NewFakeRecorder(32)
+		hostRootDir = GinkgoT().TempDir()
 		uninstallScriptPath = filepath.Join(GinkgoT().TempDir(), "uninstall.sh")
 		hostReconciler = &reconciler.HostReconciler{
 			Client:                  k8sClient,
@@ -58,7 +60,8 @@ var _ = Describe("Byohost Agent Tests", func() {
 			Recorder:                recorder,
 			SkipK8sInstallation:     false,
 			UninstallScriptPath:     uninstallScriptPath,
-			ProvisionedHostDetector: reconciler.NewProvisionedHostDetectorWithRoot(GinkgoT().TempDir()),
+			EtcdDataDir:             filepath.Join(hostRootDir, "var", "lib", "etcd"),
+			ProvisionedHostDetector: reconciler.NewProvisionedHostDetectorWithRoot(hostRootDir),
 		}
 	})
 
@@ -358,6 +361,32 @@ runCmd:
 							// TODO: improve test to remove this event
 							"Warning ResetK8sNodeFailed k8s Node Reset failed",
 						}))
+					})
+
+					It("should remove leftover etcd data directory during bootstrap failure recovery", func() {
+						v1beta1conditions.MarkTrue(byoHost, infrastructurev1beta1.K8sComponentsInstallationSucceeded)
+						Expect(patchHelper.Patch(ctx, byoHost, v1beta1patch.WithStatusObservedGeneration{})).NotTo(HaveOccurred())
+
+						etcdMemberDir := filepath.Join(hostRootDir, "var", "lib", "etcd", "member")
+						fakeCommandRunner.RunCmdStub = func(_ context.Context, cmd string) error {
+							if cmd != reconciler.KubeadmResetCommand {
+								if err := os.MkdirAll(etcdMemberDir, 0o755); err != nil {
+									return err
+								}
+								return errors.New("bootstrap failed")
+							}
+							return nil
+						}
+
+						result, reconcilerErr := hostReconciler.Reconcile(ctx, controllerruntime.Request{
+							NamespacedName: byoHostLookupKey,
+						})
+						Expect(result).To(Equal(controllerruntime.Result{}))
+						Expect(reconcilerErr).To(HaveOccurred())
+
+						_, statErr := os.Stat(hostReconciler.EtcdDataDir)
+						Expect(os.IsNotExist(statErr)).To(BeTrue())
+						Expect(hostReconciler.ProvisionedHostDetector.IsProvisioned()).To(BeFalse())
 					})
 
 					It("should return error if install script execution failed", func() {
@@ -698,6 +727,23 @@ runCmd:
 				updatedByoHost := &infrastructurev1beta1.ByoHost{}
 				Expect(k8sClient.Get(ctx, byoHostLookupKey, updatedByoHost)).To(Succeed())
 				Expect(updatedByoHost.Status.LastReset.ByoMachineUID).To(Equal(byoMachine.UID))
+			})
+
+			It("should remove leftover etcd data directory during reset so the host is not detected as provisioned", func() {
+				etcdMemberDir := filepath.Join(hostRootDir, "var", "lib", "etcd", "member")
+				Expect(os.MkdirAll(etcdMemberDir, 0o755)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(etcdMemberDir, "snap"), []byte("data"), 0o600)).To(Succeed())
+				Expect(hostReconciler.ProvisionedHostDetector.IsProvisioned()).To(BeTrue())
+
+				hostReconciler.SkipK8sInstallation = true
+				_, reconcilerErr := hostReconciler.Reconcile(ctx, controllerruntime.Request{
+					NamespacedName: byoHostLookupKey,
+				})
+				Expect(reconcilerErr).ToNot(HaveOccurred())
+
+				_, statErr := os.Stat(hostReconciler.EtcdDataDir)
+				Expect(os.IsNotExist(statErr)).To(BeTrue())
+				Expect(hostReconciler.ProvisionedHostDetector.IsProvisioned()).To(BeFalse())
 			})
 		})
 

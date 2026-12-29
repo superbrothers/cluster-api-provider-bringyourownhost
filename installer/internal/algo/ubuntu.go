@@ -263,6 +263,10 @@ if pgrep -x containerd-shim >/dev/null; then
 	echo "Some containerd shims are still running after stopping containerd." >&2
 	exit 1
 fi
+# kubeadm reset removes /var/lib/etcd before stopping static-pod containers, so
+# the etcd container can recreate /var/lib/etcd/member before exiting. Remove it
+# again now that all containers have stopped.
+rm -rf /var/lib/etcd
 
 ## remove the Kubernetes packages
 apt-mark unhold kubelet kubeadm kubectl >/dev/null 2>&1 || true
