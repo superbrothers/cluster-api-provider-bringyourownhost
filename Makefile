@@ -39,10 +39,10 @@ BIN_DIR := bin
 TOOLS_BIN_DIR := $(TOOLS_DIR)/$(BIN_DIR)
 GINKGO := $(TOOLS_BIN_DIR)/ginkgo
 GINKGO_PKG := github.com/onsi/ginkgo/v2/ginkgo
-SETUP_ENVTEST_VER := v0.25.2
+SETUP_ENVTEST_VER := v0.25.3
 SETUP_ENVTEST := $(TOOLS_BIN_DIR)/setup-envtest
 # Kubernetes version of the control plane binaries that envtest runs.
-ENVTEST_K8S_VERSION ?= 1.36.2
+ENVTEST_K8S_VERSION ?= 1.37.0
 ENVTEST_ASSETS = KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use -p path --bin-dir $(TOOLS_BIN_DIR) $(ENVTEST_K8S_VERSION))"
 
 BYOH_TEMPLATES := $(REPO_ROOT)/test/e2e/data/infrastructure-provider-byoh
@@ -110,7 +110,7 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
-GOLANGCI_LINT_VER := v2.12.2
+GOLANGCI_LINT_VER := v2.15.0
 GOLANGCI_LINT = $(shell pwd)/bin/golangci-lint-$(GOLANGCI_LINT_VER)
 lint: golangci-lint ## Run golangci-lint.
 	$(GOLANGCI_LINT) config verify
@@ -225,12 +225,12 @@ publish-infra-yaml:kustomize # Generate infrastructure-components.yaml for the p
 	cd config/manager && $(KUSTOMIZE) edit set image ghcr.io/superbrothers/cluster-api-byoh-controller=${IMG}
 	$(KUSTOMIZE) build config/default > infrastructure-components.yaml
 
-CONTROLLER_GEN_VER := v0.21.0
+CONTROLLER_GEN_VER := v0.23.0
 CONTROLLER_GEN = $(shell pwd)/bin/controller-gen-$(CONTROLLER_GEN_VER)
 controller-gen: ## Download controller-gen locally if necessary.
 	$(call go-get-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_GEN_VER))
 
-KUSTOMIZE_VER := v5.7.0
+KUSTOMIZE_VER := v5.8.2
 KUSTOMIZE = $(shell pwd)/bin/kustomize-$(KUSTOMIZE_VER)
 kustomize: ## Download kustomize locally if necessary.
 	$(call go-get-tool,$(KUSTOMIZE),sigs.k8s.io/kustomize/kustomize/v5@$(KUSTOMIZE_VER))
