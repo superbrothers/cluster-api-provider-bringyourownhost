@@ -69,7 +69,7 @@ func ParseWriteFiles(bootstrapScript string) ([]Files, error) {
 func (se ScriptExecutor) Execute(bootstrapScript string) error {
 	cloudInitData := bootstrapConfig{}
 	if err := yaml.Unmarshal([]byte(bootstrapScript), &cloudInitData); err != nil {
-		return errors.Wrapf(err, "error parsing write_files action: %s", bootstrapScript)
+		return errors.Wrap(err, "error parsing write_files action")
 	}
 
 	for i := range cloudInitData.FilesToWrite {
@@ -96,10 +96,10 @@ func (se ScriptExecutor) Execute(bootstrapScript string) error {
 		}
 	}
 
-	for _, cmd := range cloudInitData.CommandsToExecute {
+	for i, cmd := range cloudInitData.CommandsToExecute {
 		err := se.RunCmdExecutor.RunCmd(context.TODO(), cmd)
 		if err != nil {
-			return errors.Wrap(err, fmt.Sprintf("Error running the command %s", cmd))
+			return errors.Wrapf(err, "error running runCmd[%d]", i)
 		}
 	}
 	return nil
@@ -137,7 +137,7 @@ func decodeContent(content string, encodings []string) (string, error) {
 		case mimeTypePlainText:
 			continue
 		default:
-			return content, errors.Errorf("Unknown bootstrap data encoding: %q", content)
+			return content, errors.Errorf("Unknown bootstrap data encoding: %q", e)
 		}
 	}
 	return content, nil

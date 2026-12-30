@@ -341,6 +341,7 @@ runCmd:
 
 						Expect(result).To(Equal(controllerruntime.Result{}))
 						Expect(reconcilerErr).To(HaveOccurred())
+						Expect(reconcilerErr.Error()).NotTo(ContainSubstring("echo 'test'"))
 
 						updatedByoHost := &infrastructurev1beta1.ByoHost{}
 						err := k8sClient.Get(ctx, byoHostLookupKey, updatedByoHost)

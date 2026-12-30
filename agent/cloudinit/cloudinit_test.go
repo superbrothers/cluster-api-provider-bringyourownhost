@@ -102,11 +102,17 @@ runCmd:
 
 		})
 
-		It("should error out when an invalid yaml is passed", func() {
-			err := scriptExecutor.Execute("invalid yaml")
+		It("should error out when an invalid yaml is passed without leaking bootstrap data", func() {
+			secretToken := "abcdef.0123456789abcdef"
+			secretKey := "SUPER_SECRET_CA_PRIVATE_KEY"
+			invalidBootstrap := fmt.Sprintf("invalid yaml containing token=%s and key=%s", secretToken, secretKey)
+
+			err := scriptExecutor.Execute(invalidBootstrap)
 
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("error parsing write_files action"))
+			Expect(err.Error()).NotTo(ContainSubstring(secretToken))
+			Expect(err.Error()).NotTo(ContainSubstring(secretKey))
 		})
 
 		It("should error out when there is not enough permission to mkdir", func() {
@@ -148,14 +154,20 @@ runCmd:
 			Expect(fakeFileWriter.WriteToFileCallCount()).To(Equal(0))
 		})
 
-		It("should error out when command execution fails", func() {
+		It("should error out when command execution fails without leaking the command body", func() {
+			secretCmd := "kubeadm join 10.0.0.1:6443 --token abcdef.0123456789abcdef --discovery-token-ca-cert-hash sha256:deadbeef"
+			bootstrapWithSecretCmd := fmt.Sprintf("runCmd:\n- %s\n", secretCmd)
+
 			fakeCmdExecutor.RunCmdReturns(errors.New("command execution failed"))
-			err := scriptExecutor.Execute(defaultBootstrapSecret)
+			err := scriptExecutor.Execute(bootstrapWithSecretCmd)
 			Expect(err).To(HaveOccurred())
 
 			Expect(fakeCmdExecutor.RunCmdCallCount()).To(Equal(1))
 
+			Expect(err.Error()).To(ContainSubstring("error running runCmd[0]"))
 			Expect(err.Error()).To(ContainSubstring("command execution failed"))
+			Expect(err.Error()).NotTo(ContainSubstring("abcdef.0123456789abcdef"))
+			Expect(err.Error()).NotTo(ContainSubstring("kubeadm join"))
 		})
 	})
 })
