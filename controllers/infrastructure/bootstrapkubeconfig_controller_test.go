@@ -12,6 +12,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	infrav1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
+	controllers "github.com/superbrothers/cluster-api-provider-bringyourownhost/controllers/infrastructure"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -21,6 +22,7 @@ import (
 	v1beta1patch "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -205,6 +207,212 @@ var _ = Describe("Controllers/BoottrapKubeconfigController", func() {
 				NamespacedName: bootstrapKubeconfigLookupKey})
 			Expect(err).NotTo(HaveOccurred())
 
+			err = k8sClientUncached.Get(ctx, bootstrapKubeconfigLookupKey, &infrav1.BootstrapKubeconfig{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("should not delete the bootstrap token Secret when host-namespace annotation does not match", func() {
+			_, err := bootstrapKubeconfigReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: bootstrapKubeconfigLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			createdBootstrapKubeconfig := &infrav1.BootstrapKubeconfig{}
+			Expect(k8sClientUncached.Get(ctx, bootstrapKubeconfigLookupKey, createdBootstrapKubeconfig)).To(Succeed())
+			Expect(createdBootstrapKubeconfig.Status.BootstrapKubeconfigData).NotTo(BeNil())
+
+			bootstrapKubeconfigFileData, err := clientcmd.Load([]byte(*createdBootstrapKubeconfig.Status.BootstrapKubeconfigData))
+			Expect(err).NotTo(HaveOccurred())
+			tokenID, _, found := strings.Cut(bootstrapKubeconfigFileData.AuthInfos[infrav1.DefaultAuth].Token, ".")
+			Expect(found).To(BeTrue())
+			tokenKey := types.NamespacedName{Namespace: metav1.NamespaceSystem, Name: "bootstrap-token-" + tokenID}
+
+			tokenSecret := &corev1.Secret{}
+			Expect(k8sClientUncached.Get(ctx, tokenKey, tokenSecret)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, tokenSecret))).To(Succeed())
+			})
+			tokenSecret.Annotations[infrav1.BootstrapTokenHostNamespaceAnnotation] = "other-namespace"
+			Expect(k8sClientUncached.Update(ctx, tokenSecret)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(tokenSecret, func(object client.Object) bool {
+				return object.GetAnnotations()[infrav1.BootstrapTokenHostNamespaceAnnotation] == "other-namespace"
+			})
+
+			Expect(k8sClientUncached.Delete(ctx, createdBootstrapKubeconfig)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(createdBootstrapKubeconfig, func(object client.Object) bool {
+				return !object.GetDeletionTimestamp().IsZero()
+			})
+
+			_, err = bootstrapKubeconfigReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: bootstrapKubeconfigLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			// Secret must still exist, while BootstrapKubeconfig is deleted.
+			Expect(k8sClientUncached.Get(ctx, tokenKey, &corev1.Secret{})).To(Succeed())
+			err = k8sClientUncached.Get(ctx, bootstrapKubeconfigLookupKey, &infrav1.BootstrapKubeconfig{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("should not delete the bootstrap token Secret when host-name annotation does not match", func() {
+			_, err := bootstrapKubeconfigReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: bootstrapKubeconfigLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			createdBootstrapKubeconfig := &infrav1.BootstrapKubeconfig{}
+			Expect(k8sClientUncached.Get(ctx, bootstrapKubeconfigLookupKey, createdBootstrapKubeconfig)).To(Succeed())
+			Expect(createdBootstrapKubeconfig.Status.BootstrapKubeconfigData).NotTo(BeNil())
+
+			bootstrapKubeconfigFileData, err := clientcmd.Load([]byte(*createdBootstrapKubeconfig.Status.BootstrapKubeconfigData))
+			Expect(err).NotTo(HaveOccurred())
+			tokenID, _, found := strings.Cut(bootstrapKubeconfigFileData.AuthInfos[infrav1.DefaultAuth].Token, ".")
+			Expect(found).To(BeTrue())
+			tokenKey := types.NamespacedName{Namespace: metav1.NamespaceSystem, Name: "bootstrap-token-" + tokenID}
+
+			tokenSecret := &corev1.Secret{}
+			Expect(k8sClientUncached.Get(ctx, tokenKey, tokenSecret)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, tokenSecret))).To(Succeed())
+			})
+			tokenSecret.Annotations[infrav1.BootstrapTokenHostNameAnnotation] = "other-host"
+			Expect(k8sClientUncached.Update(ctx, tokenSecret)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(tokenSecret, func(object client.Object) bool {
+				return object.GetAnnotations()[infrav1.BootstrapTokenHostNameAnnotation] == "other-host"
+			})
+
+			Expect(k8sClientUncached.Delete(ctx, createdBootstrapKubeconfig)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(createdBootstrapKubeconfig, func(object client.Object) bool {
+				return !object.GetDeletionTimestamp().IsZero()
+			})
+
+			_, err = bootstrapKubeconfigReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: bootstrapKubeconfigLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(k8sClientUncached.Get(ctx, tokenKey, &corev1.Secret{})).To(Succeed())
+			err = k8sClientUncached.Get(ctx, bootstrapKubeconfigLookupKey, &infrav1.BootstrapKubeconfig{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("should not delete the bootstrap token Secret when BYOH ownership annotations are absent", func() {
+			_, err := bootstrapKubeconfigReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: bootstrapKubeconfigLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			createdBootstrapKubeconfig := &infrav1.BootstrapKubeconfig{}
+			Expect(k8sClientUncached.Get(ctx, bootstrapKubeconfigLookupKey, createdBootstrapKubeconfig)).To(Succeed())
+			Expect(createdBootstrapKubeconfig.Status.BootstrapKubeconfigData).NotTo(BeNil())
+
+			bootstrapKubeconfigFileData, err := clientcmd.Load([]byte(*createdBootstrapKubeconfig.Status.BootstrapKubeconfigData))
+			Expect(err).NotTo(HaveOccurred())
+			tokenID, _, found := strings.Cut(bootstrapKubeconfigFileData.AuthInfos[infrav1.DefaultAuth].Token, ".")
+			Expect(found).To(BeTrue())
+			tokenKey := types.NamespacedName{Namespace: metav1.NamespaceSystem, Name: "bootstrap-token-" + tokenID}
+
+			tokenSecret := &corev1.Secret{}
+			Expect(k8sClientUncached.Get(ctx, tokenKey, tokenSecret)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, tokenSecret))).To(Succeed())
+			})
+			tokenSecret.Annotations = nil
+			Expect(k8sClientUncached.Update(ctx, tokenSecret)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(tokenSecret, func(object client.Object) bool {
+				return len(object.GetAnnotations()) == 0
+			})
+
+			Expect(k8sClientUncached.Delete(ctx, createdBootstrapKubeconfig)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(createdBootstrapKubeconfig, func(object client.Object) bool {
+				return !object.GetDeletionTimestamp().IsZero()
+			})
+
+			_, err = bootstrapKubeconfigReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: bootstrapKubeconfigLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(k8sClientUncached.Get(ctx, tokenKey, &corev1.Secret{})).To(Succeed())
+			err = k8sClientUncached.Get(ctx, bootstrapKubeconfigLookupKey, &infrav1.BootstrapKubeconfig{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("should delete the bootstrap token Secret with a UID precondition", func() {
+			_, err := bootstrapKubeconfigReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: bootstrapKubeconfigLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			createdBootstrapKubeconfig := &infrav1.BootstrapKubeconfig{}
+			Expect(k8sClientUncached.Get(ctx, bootstrapKubeconfigLookupKey, createdBootstrapKubeconfig)).To(Succeed())
+			Expect(createdBootstrapKubeconfig.Status.BootstrapKubeconfigData).NotTo(BeNil())
+
+			bootstrapKubeconfigFileData, err := clientcmd.Load([]byte(*createdBootstrapKubeconfig.Status.BootstrapKubeconfigData))
+			Expect(err).NotTo(HaveOccurred())
+			tokenID, _, found := strings.Cut(bootstrapKubeconfigFileData.AuthInfos[infrav1.DefaultAuth].Token, ".")
+			Expect(found).To(BeTrue())
+			tokenKey := types.NamespacedName{Namespace: metav1.NamespaceSystem, Name: "bootstrap-token-" + tokenID}
+
+			originalSecret := &corev1.Secret{}
+			Expect(k8sClientUncached.Get(ctx, tokenKey, originalSecret)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Namespace: tokenKey.Namespace, Name: tokenKey.Name},
+				}))).To(Succeed())
+			})
+
+			Expect(k8sClientUncached.Delete(ctx, createdBootstrapKubeconfig)).To(Succeed())
+
+			var capturedUID *types.UID
+			replaced := false
+			watchClient, clientErr := client.NewWithWatch(cfg, client.Options{Scheme: scheme.Scheme})
+			Expect(clientErr).NotTo(HaveOccurred())
+			interceptedClient := interceptor.NewClient(watchClient, interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if secret, ok := obj.(*corev1.Secret); ok && secret.Name == tokenKey.Name && !replaced {
+						deleteOpts := &client.DeleteOptions{}
+						for _, opt := range opts {
+							opt.ApplyToDelete(deleteOpts)
+						}
+						if deleteOpts.Preconditions != nil {
+							capturedUID = deleteOpts.Preconditions.UID
+						}
+						// Simulate the Secret being replaced with a different UID and owner
+						// between Get and Delete.
+						Expect(c.Delete(ctx, originalSecret)).To(Succeed())
+						replacement := &corev1.Secret{
+							ObjectMeta: metav1.ObjectMeta{
+								Name:      tokenKey.Name,
+								Namespace: tokenKey.Namespace,
+								Annotations: map[string]string{
+									infrav1.BootstrapTokenHostNamespaceAnnotation: "other-namespace",
+									infrav1.BootstrapTokenHostNameAnnotation:      "other-host",
+								},
+							},
+						}
+						Expect(c.Create(ctx, replacement)).To(Succeed())
+						replaced = true
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+
+			reconcilerWithInterceptor := &controllers.BootstrapKubeconfigReconciler{
+				Client: interceptedClient,
+			}
+			_, err = reconcilerWithInterceptor.Reconcile(ctx, reconcile.Request{
+				NamespacedName: bootstrapKubeconfigLookupKey})
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsConflict(err)).To(BeTrue())
+			Expect(capturedUID).NotTo(BeNil())
+			Expect(*capturedUID).To(Equal(originalSecret.UID))
+
+			// The replacement Secret must still exist after the precondition failure.
+			remainingSecret := &corev1.Secret{}
+			Expect(k8sClientUncached.Get(ctx, tokenKey, remainingSecret)).To(Succeed())
+			Expect(remainingSecret.UID).NotTo(Equal(originalSecret.UID))
+
+			// A subsequent reconcile observes the replacement's non-matching annotations,
+			// leaves it intact, and removes the finalizer.
+			_, err = reconcilerWithInterceptor.Reconcile(ctx, reconcile.Request{
+				NamespacedName: bootstrapKubeconfigLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(k8sClientUncached.Get(ctx, tokenKey, &corev1.Secret{})).To(Succeed())
 			err = k8sClientUncached.Get(ctx, bootstrapKubeconfigLookupKey, &infrav1.BootstrapKubeconfig{})
 			Expect(apierrors.IsNotFound(err)).To(BeTrue())
 		})
