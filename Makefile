@@ -110,7 +110,7 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
-GOLANGCI_LINT_VER := v2.15.0
+GOLANGCI_LINT_VER := v2.16.0
 GOLANGCI_LINT = $(shell pwd)/bin/golangci-lint-$(GOLANGCI_LINT_VER)
 lint: golangci-lint ## Run golangci-lint.
 	$(GOLANGCI_LINT) config verify
@@ -237,17 +237,17 @@ CONTROLLER_GEN = $(shell pwd)/bin/controller-gen-$(CONTROLLER_GEN_VER)
 controller-gen: ## Download controller-gen locally if necessary.
 	$(call go-get-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_GEN_VER))
 
-KUSTOMIZE_VER := v5.8.2
+KUSTOMIZE_VER := v5.8.3
 KUSTOMIZE = $(shell pwd)/bin/kustomize-$(KUSTOMIZE_VER)
 kustomize: ## Download kustomize locally if necessary.
 	$(call go-get-tool,$(KUSTOMIZE),sigs.k8s.io/kustomize/kustomize/v5@$(KUSTOMIZE_VER))
 
-YQ_VER := v4.45.4
+YQ_VER := v4.55.1
 YQ = $(shell pwd)/bin/yq-$(YQ_VER)
 yq: ## Download yq locally if necessary.
 	$(call go-get-tool,$(YQ),github.com/mikefarah/yq/v4@$(YQ_VER))
 
-NFPM_VER := v2.48.0
+NFPM_VER := v2.49.2
 # Not in bin, which the container that builds the host agent creates as root.
 NFPM = $(TOOLS_BIN_DIR)/nfpm-$(NFPM_VER)
 nfpm: ## Download nfpm locally if necessary.

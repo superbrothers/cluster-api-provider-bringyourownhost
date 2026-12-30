@@ -11,27 +11,28 @@ import (
 type FakeICmdRunner struct {
 	RunCmdStub        func(context.Context, string) error
 	runCmdMutex       sync.RWMutex
-	runCmdArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-	}
-	runCmdReturns struct {
+	runCmdArgsForCall []FakeICmdRunnerRunCmdArgs
+	runCmdReturns     struct {
 		result1 error
 	}
 	runCmdReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeICmdRunnerRunCmdArgs holds the arguments of one call to RunCmd.
+type FakeICmdRunnerRunCmdArgs struct {
+	Arg1 context.Context
+	Arg2 string
 }
 
 func (fake *FakeICmdRunner) RunCmd(arg1 context.Context, arg2 string) error {
 	fake.runCmdMutex.Lock()
 	ret, specificReturn := fake.runCmdReturnsOnCall[len(fake.runCmdArgsForCall)]
-	fake.runCmdArgsForCall = append(fake.runCmdArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-	}{arg1, arg2})
+	fake.runCmdArgsForCall = append(fake.runCmdArgsForCall, FakeICmdRunnerRunCmdArgs{arg1, arg2})
 	stub := fake.RunCmdStub
 	fakeReturns := fake.runCmdReturns
 	fake.recordInvocation("RunCmd", []interface{}{arg1, arg2})
@@ -61,7 +62,15 @@ func (fake *FakeICmdRunner) RunCmdArgsForCall(i int) (context.Context, string) {
 	fake.runCmdMutex.RLock()
 	defer fake.runCmdMutex.RUnlock()
 	argsForCall := fake.runCmdArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeICmdRunner) RunCmdArgs() []FakeICmdRunnerRunCmdArgs {
+	fake.runCmdMutex.RLock()
+	defer fake.runCmdMutex.RUnlock()
+	args := make([]FakeICmdRunnerRunCmdArgs, len(fake.runCmdArgsForCall))
+	copy(args, fake.runCmdArgsForCall)
+	return args
 }
 
 func (fake *FakeICmdRunner) RunCmdReturns(result1 error) {
@@ -90,8 +99,6 @@ func (fake *FakeICmdRunner) RunCmdReturnsOnCall(i int, result1 error) {
 func (fake *FakeICmdRunner) Invocations() map[string][][]interface{} {
 	fake.invocationsMutex.RLock()
 	defer fake.invocationsMutex.RUnlock()
-	fake.runCmdMutex.RLock()
-	defer fake.runCmdMutex.RUnlock()
 	copiedInvocations := map[string][][]interface{}{}
 	for key, value := range fake.invocations {
 		copiedInvocations[key] = value
@@ -99,9 +106,18 @@ func (fake *FakeICmdRunner) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeICmdRunner) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeICmdRunner) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

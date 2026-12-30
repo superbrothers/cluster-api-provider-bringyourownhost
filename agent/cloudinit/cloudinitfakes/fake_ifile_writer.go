@@ -10,10 +10,8 @@ import (
 type FakeIFileWriter struct {
 	MkdirIfNotExistsStub        func(string) error
 	mkdirIfNotExistsMutex       sync.RWMutex
-	mkdirIfNotExistsArgsForCall []struct {
-		arg1 string
-	}
-	mkdirIfNotExistsReturns struct {
+	mkdirIfNotExistsArgsForCall []FakeIFileWriterMkdirIfNotExistsArgs
+	mkdirIfNotExistsReturns     struct {
 		result1 error
 	}
 	mkdirIfNotExistsReturnsOnCall map[int]struct {
@@ -21,25 +19,32 @@ type FakeIFileWriter struct {
 	}
 	WriteToFileStub        func(*cloudinit.Files) error
 	writeToFileMutex       sync.RWMutex
-	writeToFileArgsForCall []struct {
-		arg1 *cloudinit.Files
-	}
-	writeToFileReturns struct {
+	writeToFileArgsForCall []FakeIFileWriterWriteToFileArgs
+	writeToFileReturns     struct {
 		result1 error
 	}
 	writeToFileReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeIFileWriterMkdirIfNotExistsArgs holds the arguments of one call to MkdirIfNotExists.
+type FakeIFileWriterMkdirIfNotExistsArgs struct {
+	Arg1 string
+}
+
+// FakeIFileWriterWriteToFileArgs holds the arguments of one call to WriteToFile.
+type FakeIFileWriterWriteToFileArgs struct {
+	Arg1 *cloudinit.Files
 }
 
 func (fake *FakeIFileWriter) MkdirIfNotExists(arg1 string) error {
 	fake.mkdirIfNotExistsMutex.Lock()
 	ret, specificReturn := fake.mkdirIfNotExistsReturnsOnCall[len(fake.mkdirIfNotExistsArgsForCall)]
-	fake.mkdirIfNotExistsArgsForCall = append(fake.mkdirIfNotExistsArgsForCall, struct {
-		arg1 string
-	}{arg1})
+	fake.mkdirIfNotExistsArgsForCall = append(fake.mkdirIfNotExistsArgsForCall, FakeIFileWriterMkdirIfNotExistsArgs{arg1})
 	stub := fake.MkdirIfNotExistsStub
 	fakeReturns := fake.mkdirIfNotExistsReturns
 	fake.recordInvocation("MkdirIfNotExists", []interface{}{arg1})
@@ -69,7 +74,15 @@ func (fake *FakeIFileWriter) MkdirIfNotExistsArgsForCall(i int) string {
 	fake.mkdirIfNotExistsMutex.RLock()
 	defer fake.mkdirIfNotExistsMutex.RUnlock()
 	argsForCall := fake.mkdirIfNotExistsArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeIFileWriter) MkdirIfNotExistsArgs() []FakeIFileWriterMkdirIfNotExistsArgs {
+	fake.mkdirIfNotExistsMutex.RLock()
+	defer fake.mkdirIfNotExistsMutex.RUnlock()
+	args := make([]FakeIFileWriterMkdirIfNotExistsArgs, len(fake.mkdirIfNotExistsArgsForCall))
+	copy(args, fake.mkdirIfNotExistsArgsForCall)
+	return args
 }
 
 func (fake *FakeIFileWriter) MkdirIfNotExistsReturns(result1 error) {
@@ -98,9 +111,7 @@ func (fake *FakeIFileWriter) MkdirIfNotExistsReturnsOnCall(i int, result1 error)
 func (fake *FakeIFileWriter) WriteToFile(arg1 *cloudinit.Files) error {
 	fake.writeToFileMutex.Lock()
 	ret, specificReturn := fake.writeToFileReturnsOnCall[len(fake.writeToFileArgsForCall)]
-	fake.writeToFileArgsForCall = append(fake.writeToFileArgsForCall, struct {
-		arg1 *cloudinit.Files
-	}{arg1})
+	fake.writeToFileArgsForCall = append(fake.writeToFileArgsForCall, FakeIFileWriterWriteToFileArgs{arg1})
 	stub := fake.WriteToFileStub
 	fakeReturns := fake.writeToFileReturns
 	fake.recordInvocation("WriteToFile", []interface{}{arg1})
@@ -130,7 +141,15 @@ func (fake *FakeIFileWriter) WriteToFileArgsForCall(i int) *cloudinit.Files {
 	fake.writeToFileMutex.RLock()
 	defer fake.writeToFileMutex.RUnlock()
 	argsForCall := fake.writeToFileArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeIFileWriter) WriteToFileArgs() []FakeIFileWriterWriteToFileArgs {
+	fake.writeToFileMutex.RLock()
+	defer fake.writeToFileMutex.RUnlock()
+	args := make([]FakeIFileWriterWriteToFileArgs, len(fake.writeToFileArgsForCall))
+	copy(args, fake.writeToFileArgsForCall)
+	return args
 }
 
 func (fake *FakeIFileWriter) WriteToFileReturns(result1 error) {
@@ -159,10 +178,6 @@ func (fake *FakeIFileWriter) WriteToFileReturnsOnCall(i int, result1 error) {
 func (fake *FakeIFileWriter) Invocations() map[string][][]interface{} {
 	fake.invocationsMutex.RLock()
 	defer fake.invocationsMutex.RUnlock()
-	fake.mkdirIfNotExistsMutex.RLock()
-	defer fake.mkdirIfNotExistsMutex.RUnlock()
-	fake.writeToFileMutex.RLock()
-	defer fake.writeToFileMutex.RUnlock()
 	copiedInvocations := map[string][][]interface{}{}
 	for key, value := range fake.invocations {
 		copiedInvocations[key] = value
@@ -170,9 +185,18 @@ func (fake *FakeIFileWriter) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeIFileWriter) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeIFileWriter) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

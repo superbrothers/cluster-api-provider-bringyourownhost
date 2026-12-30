@@ -10,10 +10,8 @@ import (
 type FakeITemplateParser struct {
 	ParseTemplateStub        func(string) (string, error)
 	parseTemplateMutex       sync.RWMutex
-	parseTemplateArgsForCall []struct {
-		arg1 string
-	}
-	parseTemplateReturns struct {
+	parseTemplateArgsForCall []FakeITemplateParserParseTemplateArgs
+	parseTemplateReturns     struct {
 		result1 string
 		result2 error
 	}
@@ -22,15 +20,19 @@ type FakeITemplateParser struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeITemplateParserParseTemplateArgs holds the arguments of one call to ParseTemplate.
+type FakeITemplateParserParseTemplateArgs struct {
+	Arg1 string
 }
 
 func (fake *FakeITemplateParser) ParseTemplate(arg1 string) (string, error) {
 	fake.parseTemplateMutex.Lock()
 	ret, specificReturn := fake.parseTemplateReturnsOnCall[len(fake.parseTemplateArgsForCall)]
-	fake.parseTemplateArgsForCall = append(fake.parseTemplateArgsForCall, struct {
-		arg1 string
-	}{arg1})
+	fake.parseTemplateArgsForCall = append(fake.parseTemplateArgsForCall, FakeITemplateParserParseTemplateArgs{arg1})
 	stub := fake.ParseTemplateStub
 	fakeReturns := fake.parseTemplateReturns
 	fake.recordInvocation("ParseTemplate", []interface{}{arg1})
@@ -60,7 +62,15 @@ func (fake *FakeITemplateParser) ParseTemplateArgsForCall(i int) string {
 	fake.parseTemplateMutex.RLock()
 	defer fake.parseTemplateMutex.RUnlock()
 	argsForCall := fake.parseTemplateArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeITemplateParser) ParseTemplateArgs() []FakeITemplateParserParseTemplateArgs {
+	fake.parseTemplateMutex.RLock()
+	defer fake.parseTemplateMutex.RUnlock()
+	args := make([]FakeITemplateParserParseTemplateArgs, len(fake.parseTemplateArgsForCall))
+	copy(args, fake.parseTemplateArgsForCall)
+	return args
 }
 
 func (fake *FakeITemplateParser) ParseTemplateReturns(result1 string, result2 error) {
@@ -92,8 +102,6 @@ func (fake *FakeITemplateParser) ParseTemplateReturnsOnCall(i int, result1 strin
 func (fake *FakeITemplateParser) Invocations() map[string][][]interface{} {
 	fake.invocationsMutex.RLock()
 	defer fake.invocationsMutex.RUnlock()
-	fake.parseTemplateMutex.RLock()
-	defer fake.parseTemplateMutex.RUnlock()
 	copiedInvocations := map[string][][]interface{}{}
 	for key, value := range fake.invocations {
 		copiedInvocations[key] = value
@@ -101,9 +109,18 @@ func (fake *FakeITemplateParser) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeITemplateParser) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeITemplateParser) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}
