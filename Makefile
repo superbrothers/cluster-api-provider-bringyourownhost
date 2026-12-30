@@ -118,6 +118,13 @@ lint: golangci-lint ## Run golangci-lint.
 golangci-lint: ## Download golangci-lint locally if necessary.
 	$(call go-get-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VER))
 
+GOVULNCHECK_VER := v1.11.0
+GOVULNCHECK = $(shell pwd)/bin/govulncheck-$(GOVULNCHECK_VER)
+govulncheck: $(GOVULNCHECK) ## Run govulncheck.
+	$(GOVULNCHECK) ./...
+$(GOVULNCHECK):
+	$(call go-get-tool,$(GOVULNCHECK),golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VER))
+
 update-containerd-service: ## Update the systemd unit of containerd in the installer to the one of its default version.
 	hack/update-containerd-service.sh
 

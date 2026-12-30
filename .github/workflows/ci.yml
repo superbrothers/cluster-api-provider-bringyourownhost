@@ -49,6 +49,9 @@ jobs:
     - name: Vet
       run: make vet
 
+    - name: Check for vulnerabilities
+      run: make govulncheck
+
   # Each architecture tests its deb package on a runner of the architecture,
   # so that the binary of the agent runs on arm64 as well. The amd64 runner
   # also builds the arm64 package, as the release builds both there.
