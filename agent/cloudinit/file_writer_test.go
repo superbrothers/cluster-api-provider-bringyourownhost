@@ -130,4 +130,92 @@ var _ = Describe("FileWriter", func() {
 		err = cloudinit.FileWriter{}.WriteToFile(&file)
 		Expect(err).To(MatchError("Error Lookup user some: user: unknown user some"))
 	})
+
+	It("should create a file with 0600 permissions and leave no temporary files", func() {
+		file := cloudinit.Files{
+			Path:        path.Join(workDir, "ca.key"),
+			Permissions: "0600",
+			Content:     "secret-key-material",
+			Append:      false,
+		}
+
+		Expect(cloudinit.FileWriter{}.WriteToFile(&file)).To(Succeed())
+
+		buffer, err := os.ReadFile(file.Path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(buffer)).To(Equal(file.Content))
+
+		stats, err := os.Stat(file.Path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stats.Mode().Perm()).To(Equal(fs.FileMode(0600)))
+
+		entries, err := os.ReadDir(workDir)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(entries).To(HaveLen(1))
+		Expect(entries[0].Name()).To(Equal("ca.key"))
+	})
+
+	It("should truncate an existing longer file when overwriting with shorter content", func() {
+		filePath := path.Join(workDir, "overwrite.txt")
+		Expect(os.WriteFile(filePath, []byte("very-long-existing-content-that-must-be-truncated"), 0600)).To(Succeed())
+
+		file := cloudinit.Files{
+			Path:        filePath,
+			Permissions: "",
+			Content:     "short",
+			Append:      false,
+		}
+
+		Expect(cloudinit.FileWriter{}.WriteToFile(&file)).To(Succeed())
+
+		buffer, err := os.ReadFile(filePath)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(buffer)).To(Equal("short"))
+
+		stats, err := os.Stat(filePath)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stats.Mode().Perm()).To(Equal(fs.FileMode(0600)))
+	})
+
+	It("should create a new file with requested permissions when append mode is enabled", func() {
+		file := cloudinit.Files{
+			Path:        path.Join(workDir, "append-new.txt"),
+			Permissions: "0600",
+			Content:     "appended-line\n",
+			Append:      true,
+		}
+
+		Expect(cloudinit.FileWriter{}.WriteToFile(&file)).To(Succeed())
+
+		buffer, err := os.ReadFile(file.Path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(buffer)).To(Equal(file.Content))
+
+		stats, err := os.Stat(file.Path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stats.Mode().Perm()).To(Equal(fs.FileMode(0600)))
+	})
+
+	It("should not modify an existing file or leave temp files when permissions are invalid", func() {
+		filePath := path.Join(workDir, "existing.txt")
+		Expect(os.WriteFile(filePath, []byte("original-content"), 0600)).To(Succeed())
+
+		file := cloudinit.Files{
+			Path:        filePath,
+			Permissions: "not-octal",
+			Content:     "new-content",
+			Append:      false,
+		}
+
+		err := cloudinit.FileWriter{}.WriteToFile(&file)
+		Expect(err).To(HaveOccurred())
+
+		buffer, err := os.ReadFile(filePath)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(buffer)).To(Equal("original-content"))
+
+		entries, err := os.ReadDir(workDir)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(entries).To(HaveLen(1))
+	})
 })
