@@ -17,7 +17,7 @@ We follow semantic versioning for the releases, see https://semver.org.
 ---
 ### Steps
 
-1. If a new major or minor version is being released, open a PR that adds its release series to `metadata.yaml`, mapped to the Cluster API contract that the provider implements. This is not needed for a patch release. The provider implements the `v1beta1` contract. clusterctl v1.14 installs providers of the `v1beta1` contract along with a core provider of the `v1beta2` contract, until `v1beta1` reaches its end of life.
+1. If a new major or minor version is being released, open a PR that adds its release series to `metadata.yaml`, mapped to the Cluster API contract that the provider implements. This is not needed for a patch release. The provider implements the `v1beta1` contract. clusterctl v1.15 installs providers of the `v1beta1` contract along with a core provider of the `v1beta2` contract, until `v1beta1` reaches its end of life.
 
 2. Tag the commit of `main` to release, and push the tag:
    ```shell

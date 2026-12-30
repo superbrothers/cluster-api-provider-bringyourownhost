@@ -10,7 +10,7 @@ This is a guide on how to get started with Cluster API Provider BringYourOwnHost
 
 ## Create a management cluster
 Cluster API requires an existing Kubernetes cluster accessible via kubectl. During the installation process the
-Kubernetes cluster will be transformed into a [management cluster](https://cluster-api.sigs.k8s.io/reference/glossary.html#management-cluster) by installing the Cluster API [provider components](https://cluster-api.sigs.k8s.io/reference/glossary.html#provider-components), so it is recommended to keep it separated from any application workload. Its Kubernetes version must be one that Cluster API v1.14 supports for a management cluster, v1.33 to v1.37 (see [the supported versions](https://cluster-api.sigs.k8s.io/reference/versions)).
+Kubernetes cluster will be transformed into a [management cluster](https://cluster-api.sigs.k8s.io/reference/glossary.html#management-cluster) by installing the Cluster API [provider components](https://cluster-api.sigs.k8s.io/reference/glossary.html#provider-components), so it is recommended to keep it separated from any application workload. Its Kubernetes version must be one that Cluster API v1.15 supports for a management cluster, v1.34 to v1.38 (see [the supported versions](https://cluster-api.sigs.k8s.io/reference/versions)).
 
 **Choose one of the options below:**
 
@@ -50,7 +50,7 @@ Kubernetes cluster will be transformed into a [management cluster](https://clust
 ---
 [kind] is not designed for production use.
 
-Use a release of [kind] that creates a cluster of one of the versions above. The end-to-end tests run the management cluster with Kubernetes v1.36.4 on kind.
+Use a release of [kind] that creates a cluster of one of the versions above. The end-to-end tests run the management cluster with Kubernetes v1.37.0 on kind.
 
 ---
 
