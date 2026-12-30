@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -15,8 +16,9 @@ import (
 )
 
 const (
-	filePermission = 0644
-	dirPermission  = 0744
+	filePermission     = 0644
+	tempFilePermission = 0600
+	dirPermission      = 0744
 )
 
 //go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 -generate
@@ -45,74 +47,158 @@ func (w FileWriter) MkdirIfNotExists(dirName string) error {
 	return nil
 }
 
+type fileOwner struct {
+	uid int
+	gid int
+	set bool
+}
+
 // WriteToFile writes contents to file with appropriate permissions
 // as provided in the write_files directive of cloud-config file
 func (w FileWriter) WriteToFile(file *Files) error {
-	initPermission := fs.FileMode(filePermission)
-	if stats, err := os.Stat(file.Path); os.IsExist(err) {
-		initPermission = stats.Mode()
+	mode, hasPerm, err := parseFilePermission(file.Permissions)
+	if err != nil {
+		return err
 	}
 
-	flag := os.O_WRONLY | os.O_CREATE
+	owner, err := parseFileOwner(file.Owner)
+	if err != nil {
+		return err
+	}
+
 	if file.Append {
-		flag |= os.O_APPEND
+		return appendToFile(file.Path, file.Content, mode, hasPerm, owner)
 	}
 
-	f, err := os.OpenFile(file.Path, flag, initPermission)
+	return writeFileAtomically(file.Path, file.Content, mode, hasPerm, owner)
+}
+
+func parseFilePermission(permissions string) (fs.FileMode, bool, error) {
+	if permissions == "" {
+		return 0, false, nil
+	}
+	const (
+		base    = 8
+		bitSize = 32
+	)
+	fileMode, err := strconv.ParseUint(permissions, base, bitSize)
+	if err != nil {
+		return 0, false, errors.Wrap(err, fmt.Sprintf("Error parse the file permission %s", permissions))
+	}
+	return fs.FileMode(fileMode), true, nil
+}
+
+func parseFileOwner(ownerSpec string) (fileOwner, error) {
+	if ownerSpec == "" {
+		return fileOwner{}, nil
+	}
+	const (
+		base           = 10
+		bitSize        = 32
+		ownerFormatLen = 2
+	)
+	parts := strings.Split(ownerSpec, ":")
+	if len(parts) != ownerFormatLen {
+		return fileOwner{}, fmt.Errorf("invalid owner format '%s'", ownerSpec)
+	}
+
+	userInfo, err := user.Lookup(parts[0])
+	if err != nil {
+		return fileOwner{}, errors.Wrap(err, fmt.Sprintf("Error Lookup user %s", parts[0]))
+	}
+
+	uid, err := strconv.ParseUint(userInfo.Uid, base, bitSize)
+	if err != nil {
+		return fileOwner{}, errors.Wrap(err, fmt.Sprintf("Error convert uid %s", userInfo.Uid))
+	}
+
+	gid, err := strconv.ParseUint(userInfo.Gid, base, bitSize)
+	if err != nil {
+		return fileOwner{}, errors.Wrap(err, fmt.Sprintf("Error convert gid %s", userInfo.Gid))
+	}
+
+	return fileOwner{uid: int(uid), gid: int(gid), set: true}, nil
+}
+
+func writeFileAtomically(filePath, content string, mode fs.FileMode, hasPerm bool, owner fileOwner) error {
+	targetMode := fs.FileMode(filePermission)
+	if hasPerm {
+		targetMode = mode
+	} else if stats, err := os.Stat(filePath); err == nil {
+		targetMode = stats.Mode().Perm()
+	}
+
+	// os.CreateTemp creates the temporary file with mode 0600, so secret
+	// contents are never exposed with wider permissions before chmod.
+	tmpFile, err := os.CreateTemp(filepath.Dir(filePath), ".byoh-write-files-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if writeErr := writeAndFinalizeFile(tmpFile, content, targetMode, true, owner); writeErr != nil {
+		return writeErr
+	}
+
+	if renameErr := os.Rename(tmpPath, filePath); renameErr != nil {
+		return renameErr
+	}
+	cleanup = false
+	return nil
+}
+
+func appendToFile(filePath, content string, mode fs.FileMode, hasPerm bool, owner fileOwner) error {
+	_, statErr := os.Stat(filePath)
+	existed := statErr == nil
+
+	f, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, tempFilePermission) //nolint:gosec // File path comes from cluster bootstrap write_files configuration.
 	if err != nil {
 		return err
 	}
 
-	_, err = f.WriteString(file.Content)
-	if err != nil {
+	applyMode := hasPerm || !existed
+	targetMode := mode
+	if !hasPerm {
+		targetMode = fs.FileMode(filePermission)
+	}
+
+	return writeAndFinalizeFile(f, content, targetMode, applyMode, owner)
+}
+
+func writeAndFinalizeFile(f *os.File, content string, mode fs.FileMode, applyMode bool, owner fileOwner) error {
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
+
+	if _, err := f.WriteString(content); err != nil {
 		return err
 	}
 
-	if file.Permissions != "" {
-		var fileMode uint64
-		base := 8
-		bitSize := 32
-		fileMode, err = strconv.ParseUint(file.Permissions, base, bitSize)
-		if err != nil {
-			return errors.Wrap(err, fmt.Sprintf("Error parse the file permission %s", file.Permissions))
-		}
-
-		err = f.Chmod(fs.FileMode(fileMode))
-		if err != nil {
+	if applyMode {
+		if err := f.Chmod(mode); err != nil {
 			return err
 		}
 	}
 
-	if file.Owner != "" {
-		owner := strings.Split(file.Owner, ":")
-		base := 10
-		bitSize := 32
-		ownerFormatLen := 2
-
-		if len(owner) != ownerFormatLen {
-			return fmt.Errorf("invalid owner format '%s'", file.Owner)
-		}
-
-		userInfo, err := user.Lookup(owner[0])
-		if err != nil {
-			return errors.Wrap(err, fmt.Sprintf("Error Lookup user %s", owner[0]))
-		}
-
-		uid, err := strconv.ParseUint(userInfo.Uid, base, bitSize)
-		if err != nil {
-			return errors.Wrap(err, fmt.Sprintf("Error convert uid %s", userInfo.Uid))
-		}
-
-		gid, err := strconv.ParseUint(userInfo.Gid, base, bitSize)
-		if err != nil {
-			return errors.Wrap(err, fmt.Sprintf("Error convert gid %s", userInfo.Gid))
-		}
-
-		err = f.Chown(int(uid), int(gid))
-		if err != nil {
+	if owner.set {
+		if err := f.Chown(owner.uid, owner.gid); err != nil {
 			return err
 		}
 	}
 
+	if err := f.Sync(); err != nil {
+		return err
+	}
+
+	closed = true
 	return f.Close()
 }
