@@ -27,7 +27,7 @@ type Input struct {
 	// ContainerdReleaseURL is the base URL of the containerd releases without
 	// the trailing slash.
 	ContainerdReleaseURL string
-	// RuncVersion is the version of runc, such as "1.5.2".
+	// RuncVersion is the version of runc, such as "1.5.4".
 	RuncVersion string
 	// RuncReleaseURL is the base URL of the runc releases without the
 	// trailing slash.

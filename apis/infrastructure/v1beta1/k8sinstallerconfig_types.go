@@ -38,7 +38,7 @@ type K8sInstallerConfigSpec struct {
 	// +kubebuilder:validation:Pattern=`^https?://[^\s'"]+$`
 	ContainerdReleaseURL string `json:"containerdReleaseURL,omitempty"`
 
-	// RuncVersion is the version of runc to install, such as "1.5.2".
+	// RuncVersion is the version of runc to install, such as "1.5.4".
 	// Defaults to the version that the installer is tested with.
 	// +optional
 	// +kubebuilder:validation:Pattern=`^\d+\.\d+\.\d+$`

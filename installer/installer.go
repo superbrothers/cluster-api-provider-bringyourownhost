@@ -47,7 +47,7 @@ const (
 	DefaultContainerdReleaseURL = "https://github.com/containerd/containerd/releases/download"
 	// DefaultRuncVersion is the version of runc to install, which
 	// DefaultContainerdVersion is tested with.
-	DefaultRuncVersion = "1.5.2"
+	DefaultRuncVersion = "1.5.4"
 	// DefaultRuncReleaseURL is the base URL of the runc releases.
 	DefaultRuncReleaseURL = "https://github.com/opencontainers/runc/releases/download"
 )
@@ -74,7 +74,7 @@ type Options struct {
 	// ContainerdReleaseURL is the base URL of the containerd releases, which
 	// has the same layout as the releases on GitHub.
 	ContainerdReleaseURL string
-	// RuncVersion is the version of runc, such as "1.5.2".
+	// RuncVersion is the version of runc, such as "1.5.4".
 	RuncVersion string
 	// RuncReleaseURL is the base URL of the runc releases, which has the same
 	// layout as the releases on GitHub.

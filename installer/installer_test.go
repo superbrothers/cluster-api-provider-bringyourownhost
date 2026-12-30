@@ -54,7 +54,7 @@ var _ = Describe("Byohost Installer Tests", func() {
 		},
 		Entry("containerd with v", installer.Options{ContainerdVersion: "v2.3.9"}),
 		Entry("containerd without the patch", installer.Options{ContainerdVersion: "2.3"}),
-		Entry("runc with a quote", installer.Options{RuncVersion: "1.5.2'"}),
+		Entry("runc with a quote", installer.Options{RuncVersion: "1.5.4'"}),
 	)
 
 	It("fails for containerd older than 2.0.0", func() {
