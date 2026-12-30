@@ -9,11 +9,16 @@ import (
 	"context"
 	b64 "encoding/base64"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -36,23 +41,123 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/controllers/clustercache"
+	"sigs.k8s.io/cluster-api/controllers/remote"
 	"sigs.k8s.io/cluster-api/util"
 	v1beta1patch "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"
+	"sigs.k8s.io/cluster-api/util/secret"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/yaml"
 )
 
 const (
-	tenantANamespace    = "tenant-a"
-	tenantBNamespace    = "tenant-b"
-	multitenancyKeyBits = 2048
-	randomSuffixLen     = 6
-	recorderBufSize     = 32
+	tenantANamespace       = "tenant-a"
+	tenantBNamespace       = "tenant-b"
+	multitenancyKeyBits    = 2048
+	randomSuffixLen        = 6
+	recorderBufSize        = 32
+	kubeconfigTestFilePerm = 0o600
+	kubeconfigWaitTimeout  = 10 * time.Second
+	kubeconfigPollInterval = 100 * time.Millisecond
 )
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func buildWorkloadKubeconfig(serverURL, clusterFields, userFields string) string {
+	return fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: workload
+  cluster:
+    server: %s
+%s
+contexts:
+- name: workload
+  context:
+    cluster: workload
+    user: workload
+current-context: workload
+users:
+- name: workload
+  user:
+%s
+`, serverURL, clusterFields, userFields)
+}
+
+func setupTestClusterCache(
+	testCtx context.Context,
+	clusterPrefix string,
+	logBuf *syncBuffer,
+) clustercache.ClusterCache {
+
+	GinkgoHelper()
+
+	mgrCtx, mgrCancel := context.WithCancel(testCtx)
+	logger := zap.New(zap.WriteTo(io.MultiWriter(GinkgoWriter, logBuf)), zap.UseDevMode(true))
+
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme:  scheme.Scheme,
+		Metrics: metricsserver.Options{BindAddress: "0"},
+		Logger:  logger,
+	})
+	Expect(err).NotTo(HaveOccurred())
+
+	cc, err := clustercache.SetupWithManager(mgrCtx, mgr, clustercache.Options{
+		SecretClient: mgr.GetClient(),
+		Cache:        clustercache.CacheOptions{},
+		Client: clustercache.ClientOptions{
+			UserAgent: remote.DefaultClusterAPIUserAgent("byoh-controller-manager"),
+			Cache: clustercache.ClientCacheOptions{
+				DisableFor: []client.Object{
+					&corev1.ConfigMap{},
+					&corev1.Secret{},
+				},
+			},
+		},
+		ClusterFilter: func(cluster *clusterv1.Cluster) bool {
+			return cluster.Namespace == tenantANamespace && strings.HasPrefix(cluster.Name, clusterPrefix)
+		},
+	}, controller.Options{SkipNameValidation: ptr.To(true)})
+	Expect(err).NotTo(HaveOccurred())
+
+	mgrDone := make(chan struct{})
+	go func() {
+		defer GinkgoRecover()
+		defer close(mgrDone)
+		Expect(mgr.Start(mgrCtx)).To(Succeed())
+	}()
+	DeferCleanup(func() {
+		mgrCancel()
+		<-mgrDone
+	})
+
+	Expect(mgr.GetCache().WaitForCacheSync(mgrCtx)).To(BeTrue())
+	return cc
+}
 
 var byoHostGVR = schema.GroupVersionResource{
 	Group:    infrastructurev1beta1.GroupVersion.Group,
@@ -575,6 +680,124 @@ var _ = Describe("Multitenancy guardrails", func() {
 					Expect(rule.Verbs).NotTo(ContainElement("*"))
 				}
 			}
+		})
+	})
+
+	Context("Workload cluster kubeconfig validation", func() {
+		var (
+			testCtx           context.Context
+			k8sClientUncached client.Client
+			server            *httptest.Server
+			requestCount      atomic.Int32
+			logBuf            *syncBuffer
+			clusterPrefix     string
+			clusterCache      clustercache.ClusterCache
+			localFilePath     string
+		)
+
+		BeforeEach(func() {
+			testCtx = context.Background()
+			var err error
+			k8sClientUncached, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
+			Expect(err).NotTo(HaveOccurred())
+
+			ensureNamespace(testCtx, k8sClientUncached, tenantANamespace)
+
+			requestCount.Store(0)
+			server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requestCount.Add(1)
+				w.WriteHeader(http.StatusUnauthorized)
+			}))
+			DeferCleanup(server.Close)
+
+			localFilePath = filepath.Join(GinkgoT().TempDir(), "controller-secret")
+			Expect(os.WriteFile(localFilePath, []byte("controller-local-data"), kubeconfigTestFilePerm)).To(Succeed())
+
+			logBuf = &syncBuffer{}
+			clusterPrefix = "kc-val-" + util.RandomString(randomSuffixLen) + "-"
+			clusterCache = setupTestClusterCache(testCtx, clusterPrefix, logBuf)
+		})
+
+		createClusterWithKubeconfig := func(kubeconfigYAML string) client.ObjectKey {
+			GinkgoHelper()
+
+			clusterName := clusterPrefix + util.RandomString(randomSuffixLen)
+			kubeconfigSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      secret.Name(clusterName, secret.Kubeconfig),
+					Namespace: tenantANamespace,
+				},
+				Data: map[string][]byte{
+					secret.KubeconfigDataName: []byte(kubeconfigYAML),
+				},
+			}
+			Expect(k8sClientUncached.Create(testCtx, kubeconfigSecret)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(testCtx, kubeconfigSecret))).To(Succeed())
+			})
+
+			cluster := builder.Cluster(tenantANamespace, clusterName).Build()
+			Expect(k8sClientUncached.Create(testCtx, cluster)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(testCtx, cluster))).To(Succeed())
+			})
+
+			ph, err := v1beta1patch.NewHelper(cluster, k8sClientUncached)
+			Expect(err).NotTo(HaveOccurred())
+			cluster.Status.Initialization.InfrastructureProvisioned = ptr.To(true)
+			Expect(ph.Patch(testCtx, cluster)).To(Succeed())
+
+			return client.ObjectKeyFromObject(cluster)
+		}
+
+		DescribeTable("rejects kubeconfig Secrets containing file references",
+			func(buildFields func(filePath string) (string, string), wantErr string) {
+				clusterFields, userFields := buildFields(localFilePath)
+				clusterKey := createClusterWithKubeconfig(buildWorkloadKubeconfig(server.URL, clusterFields, userFields))
+
+				Eventually(func(g Gomega) {
+					state := clusterCache.GetHealthCheckingState(testCtx, clusterKey)
+					g.Expect(state.ConsecutiveFailures).To(BeNumerically(">=", 1))
+					g.Expect(state.LastProbeSuccessTime.IsZero()).To(BeTrue())
+					g.Expect(logBuf.String()).To(ContainSubstring(wantErr))
+				}, kubeconfigWaitTimeout, kubeconfigPollInterval).Should(Succeed())
+
+				_, err := clusterCache.GetClient(testCtx, clusterKey)
+				Expect(errors.Is(err, clustercache.ErrClusterNotConnected)).To(BeTrue())
+				Expect(requestCount.Load()).To(Equal(int32(0)))
+			},
+			Entry("tokenFile",
+				func(filePath string) (string, string) {
+					return "    insecure-skip-tls-verify: true", "    tokenFile: " + filePath
+				},
+				"BearerTokenFile is not supported in ClusterCache",
+			),
+			Entry("certificate-authority",
+				func(filePath string) (string, string) {
+					return "    certificate-authority: " + filePath, "    token: inline-token"
+				},
+				"TLSClientConfig.CAFile is not supported in ClusterCache",
+			),
+			Entry("client-certificate",
+				func(filePath string) (string, string) {
+					return "    insecure-skip-tls-verify: true", "    client-certificate: " + filePath + "\n    client-key: " + filePath
+				},
+				"TLSClientConfig.CertFile is not supported in ClusterCache",
+			),
+			Entry("client-key",
+				func(filePath string) (string, string) {
+					return "    insecure-skip-tls-verify: true",
+						"    client-certificate-data: " + b64.StdEncoding.EncodeToString([]byte("cert")) + "\n    client-key: " + filePath
+				},
+				"TLSClientConfig.KeyFile is not supported in ClusterCache",
+			),
+		)
+
+		It("attempts to connect when kubeconfig uses inline credentials", func() {
+			kubeconfigYAML := buildWorkloadKubeconfig(server.URL, "    insecure-skip-tls-verify: true", "    token: inline-token")
+			createClusterWithKubeconfig(kubeconfigYAML)
+
+			Eventually(requestCount.Load, kubeconfigWaitTimeout, kubeconfigPollInterval).Should(BeNumerically(">", 0))
 		})
 	})
 })
