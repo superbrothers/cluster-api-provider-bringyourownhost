@@ -38,7 +38,7 @@ const (
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=bootstrapkubeconfigs,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=bootstrapkubeconfigs/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=bootstrapkubeconfigs/finalizers,verbs=update
-//+kubebuilder:rbac:groups="",resources=secrets,verbs=create;delete
+//+kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;delete
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -139,14 +139,8 @@ func (r *BootstrapKubeconfigReconciler) reconcileDelete(ctx context.Context, boo
 		if err != nil {
 			logger.Error(err, "Failed to parse bootstrap token from status.bootstrapKubeconfigData; skipping Secret deletion")
 		} else if secretName != "" {
-			secret := &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      secretName,
-					Namespace: metav1.NamespaceSystem,
-				},
-			}
-			if err := r.Client.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
-				return ctrl.Result{}, err
+			if deleteErr := r.deleteOwnedBootstrapTokenSecret(ctx, bootstrapKubeconfig, secretName); deleteErr != nil {
+				return ctrl.Result{}, deleteErr
 			}
 		}
 	}
@@ -157,6 +151,33 @@ func (r *BootstrapKubeconfigReconciler) reconcileDelete(ctx context.Context, boo
 	}
 	controllerutil.RemoveFinalizer(bootstrapKubeconfig, infrastructurev1beta1.BootstrapKubeconfigFinalizer)
 	return ctrl.Result{}, helper.Patch(ctx, bootstrapKubeconfig)
+}
+
+func (r *BootstrapKubeconfigReconciler) deleteOwnedBootstrapTokenSecret(ctx context.Context, bootstrapKubeconfig *infrastructurev1beta1.BootstrapKubeconfig, secretName string) error {
+	logger := log.FromContext(ctx)
+	secret := &corev1.Secret{}
+	err := r.Client.Get(ctx, client.ObjectKey{
+		Name:      secretName,
+		Namespace: metav1.NamespaceSystem,
+	}, secret)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+
+	if secret.Annotations[infrastructurev1beta1.BootstrapTokenHostNamespaceAnnotation] != bootstrapKubeconfig.Namespace ||
+		secret.Annotations[infrastructurev1beta1.BootstrapTokenHostNameAnnotation] != bootstrapKubeconfig.Spec.HostName {
+		logger.Info("Bootstrap token Secret annotations do not match BootstrapKubeconfig; skipping Secret deletion",
+			"secret", secretName)
+		return nil
+	}
+
+	if deleteErr := r.Client.Delete(ctx, secret, client.Preconditions{UID: &secret.UID}); deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
+		return deleteErr
+	}
+	return nil
 }
 
 func bootstrapTokenSecretName(kubeconfigData string) (string, error) {
