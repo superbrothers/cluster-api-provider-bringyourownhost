@@ -83,15 +83,14 @@ providers:
 variables:
   # default variables for the e2e test; those values could be overridden via env variables, thus
   # allowing the same e2e config file to be re-used in different prow jobs e.g. each one with a K8s version permutation
-  KUBERNETES_VERSION: "v1.36.6"
+  KUBERNETES_VERSION: "v1.38.0"
   # The version of the kind management cluster, which must be in the kind
   # mapper of the Cluster API test framework.
   KUBERNETES_VERSION_MANAGEMENT: "v1.37.0"
   # The versions of the workload clusters that the upgrade specs upgrade from
-  # and to. Cluster API v1.15.1 supports workload clusters up to v1.38; BYOH
-  # currently tests up to v1.37.
-  KUBERNETES_VERSION_UPGRADE_FROM: "v1.36.6"
-  KUBERNETES_VERSION_UPGRADE_TO: "v1.37.2"
+  # and to. Cluster API v1.15.1 supports workload clusters up to v1.38.
+  KUBERNETES_VERSION_UPGRADE_FROM: "v1.37.2"
+  KUBERNETES_VERSION_UPGRADE_TO: "v1.38.0"
   DOCKER_SERVICE_DOMAIN: "cluster.local"
   IP_FAMILY: "IPv4"
   DOCKER_SERVICE_CIDRS: "10.128.0.0/12"

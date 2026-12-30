@@ -58,6 +58,7 @@ The default installer installs the Kubernetes version of the `Machine` from `pkg
 
 | Kubernetes | Tested patch release |
 | --- | --- |
+| v1.38 | v1.38.0 |
 | v1.37 | v1.37.2 |
 | v1.36 | v1.36.6 |
 | v1.35 | v1.35.10 |
