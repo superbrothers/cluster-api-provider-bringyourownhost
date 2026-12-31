@@ -175,13 +175,13 @@ If you are trying this on your own hosts, install the agent from the deb package
 
 1. Download the package of the architecture of the host, and check it with `checksums.txt` of the release, which has the SHA-256 of all the assets of the release:
     ```shell
-    curl -fLO https://github.com/superbrothers/cluster-api-provider-bringyourownhost/releases/download/v0.6.0/byoh-hostagent_0.6.0_$(dpkg --print-architecture).deb
-    curl -fLO https://github.com/superbrothers/cluster-api-provider-bringyourownhost/releases/download/v0.6.0/checksums.txt
+    curl -fLO https://github.com/superbrothers/cluster-api-provider-bringyourownhost/releases/download/v0.7.0/byoh-hostagent_0.7.0_$(dpkg --print-architecture).deb
+    curl -fLO https://github.com/superbrothers/cluster-api-provider-bringyourownhost/releases/download/v0.7.0/checksums.txt
     sha256sum --check --ignore-missing checksums.txt
     ```
     When it prints `OK` for the package, install the package:
     ```shell
-    sudo apt install ./byoh-hostagent_0.6.0_$(dpkg --print-architecture).deb
+    sudo apt install ./byoh-hostagent_0.7.0_$(dpkg --print-architecture).deb
     ```
     Installing the package does not start the agent.
 2. Copy the bootstrap kubeconfig of the host (for example `~/bootstrap-kubeconfig-host1.conf`) only to that host, and put it where the service reads it:
@@ -218,8 +218,8 @@ sed -i 's/    server\:.*/    server\: https\:\/\/'"$KIND_IP"'\:6443/g' ~/bootstr
 Download the binary of the agent of the release into your working directory, and check it with `checksums.txt` of the release:
 
 ```shell
-curl -fLO https://github.com/superbrothers/cluster-api-provider-bringyourownhost/releases/download/v0.6.0/byoh-hostagent-linux-amd64
-curl -fLO https://github.com/superbrothers/cluster-api-provider-bringyourownhost/releases/download/v0.6.0/checksums.txt
+curl -fLO https://github.com/superbrothers/cluster-api-provider-bringyourownhost/releases/download/v0.7.0/byoh-hostagent-linux-amd64
+curl -fLO https://github.com/superbrothers/cluster-api-provider-bringyourownhost/releases/download/v0.7.0/checksums.txt
 sha256sum --check --ignore-missing checksums.txt
 ```
 

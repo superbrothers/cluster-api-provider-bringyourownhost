@@ -6,7 +6,7 @@ Only the latest minor release series is actively maintained with security fixes.
 
 | Version | Supported |
 | --- | --- |
-| Latest minor release (`v0.6.x`) | Yes |
+| Latest minor release (`v0.7.x`) | Yes |
 | Older minor releases | No |
 
 See [docs/release.md](docs/release.md) for the patch release policy.
