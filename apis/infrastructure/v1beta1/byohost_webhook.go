@@ -49,7 +49,7 @@ const (
 	updateStatusVerb = "update the status of"
 )
 
-// HostUsername returns the username of the agent of a host, which is the
+// HostUsername returns the legacy username of the agent of a host, which is the
 // common name of its certificate: HostUsernamePrefix, followed by the namespace
 // and the name of the ByoHost of the host, separated by a colon. Neither a
 // namespace nor the name of a ByoHost has a colon. The namespace is a part of
@@ -57,6 +57,18 @@ const (
 // different ByoHosts.
 func HostUsername(namespace, name string) string {
 	return HostUsernamePrefix + namespace + ":" + name
+}
+
+// HostUsernameWithRegistrationID returns the username of the agent of a host
+// for the given registration ID: HostUsernamePrefix, followed by the namespace,
+// the name of the ByoHost, and the registration ID, separated by colons. When
+// registrationID is empty, it returns the legacy HostUsername without a
+// registration ID.
+func HostUsernameWithRegistrationID(namespace, name, registrationID string) string {
+	if registrationID == "" {
+		return HostUsername(namespace, name)
+	}
+	return HostUsername(namespace, name) + ":" + registrationID
 }
 
 // HostCSRGenerateName returns the generateName of the CSR with which the agent
@@ -79,8 +91,8 @@ func HostCSRGenerateName(namespace, name string) string {
 // ByoHosts; this webhook limits each agent to its own ByoHost, and rejects
 // what RBAC rejects too (including creation and deletion), as a second line of
 // defense. The requests of the other users, such as the manager, the
-// administrators and clusterctl, are left to RBAC, except the deletion of a
-// ByoHost in use.
+// administrators and clusterctl, are left to RBAC, except clearing
+// spec.registrationID once set and the deletion of a ByoHost in use.
 //
 //nolint:gocritic
 func (v *ByoHostValidator) Handle(ctx context.Context, req admission.Request) admission.Response {
@@ -108,8 +120,12 @@ func isHost(req *admission.Request) bool {
 // not the agent of the host of the ByoHost, or nil.
 func checkHostName(req *admission.Request, byoHost *ByoHost) *admission.Response {
 	userName := req.UserInfo.Username
-	if userName == HostUsername(byoHost.Namespace, byoHost.Name) {
+	if userName == HostUsernameWithRegistrationID(byoHost.Namespace, byoHost.Name, byoHost.Spec.RegistrationID) {
 		return nil
+	}
+	if byoHost.Spec.RegistrationID != "" {
+		response := admission.Denied(fmt.Sprintf("%s cannot %s ByoHost %s/%s: a member of %s can update the status of only the ByoHost of the namespace, name, and registration ID in its username %s<namespace>:<name>:<registrationID>", userName, verb(req), byoHost.Namespace, byoHost.Name, HostsGroup, HostUsernamePrefix))
+		return &response
 	}
 	response := admission.Denied(fmt.Sprintf("%s cannot %s ByoHost %s/%s: a member of %s can update the status of only the ByoHost of the namespace and the name in its username %s<namespace>:<name>", userName, verb(req), byoHost.Namespace, byoHost.Name, HostsGroup, HostUsernamePrefix))
 	return &response
@@ -142,14 +158,23 @@ func (v *ByoHostValidator) handleUpdate(req *admission.Request) admission.Respon
 	if err := v.decoder.Decode(*req, byoHost); err != nil {
 		return admission.Errored(http.StatusBadRequest, err)
 	}
-	if !isHost(req) {
+	if isHost(req) {
+		if req.SubResource != statusSubResource {
+			return admission.Denied(fmt.Sprintf("%s cannot update ByoHost %s/%s: a member of %s can update only the status of a ByoHost", req.UserInfo.Username, byoHost.Namespace, byoHost.Name, HostsGroup))
+		}
+		if response := checkHostName(req, byoHost); response != nil {
+			return *response
+		}
 		return admission.Allowed("")
 	}
 	if req.SubResource != statusSubResource {
-		return admission.Denied(fmt.Sprintf("%s cannot update ByoHost %s/%s: a member of %s can update only the status of a ByoHost", req.UserInfo.Username, byoHost.Namespace, byoHost.Name, HostsGroup))
-	}
-	if response := checkHostName(req, byoHost); response != nil {
-		return *response
+		oldByoHost := &ByoHost{}
+		if err := v.decoder.DecodeRaw(req.OldObject, oldByoHost); err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+		if oldByoHost.Spec.RegistrationID != "" && byoHost.Spec.RegistrationID == "" {
+			return admission.Denied(fmt.Sprintf("cannot clear spec.registrationID of ByoHost %s/%s once set", byoHost.Namespace, byoHost.Name))
+		}
 	}
 	return admission.Allowed("")
 }

@@ -60,11 +60,25 @@ var _ = Describe("ByohostWebhook/Unit", func() {
 		}
 		return admission.Request{AdmissionRequest: request}
 	}
+	newUpdateRequest := func(subResource string, oldByoHost, newByoHost *ByoHost, user v1.UserInfo) admission.Request {
+		return admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation:   admissionv1.Update,
+				SubResource: subResource,
+				UserInfo:    user,
+				OldObject:   rawExtension(oldByoHost),
+				Object:      rawExtension(newByoHost),
+			},
+		}
+	}
 	agent := func(name string) v1.UserInfo {
 		return v1.UserInfo{Username: name, Groups: []string{"byoh:hosts", "system:authenticated"}}
 	}
 	nameDeniedMessage := func(userName, verb, name string) string {
 		return fmt.Sprintf("%s cannot %s ByoHost default/%s: a member of byoh:hosts can update the status of only the ByoHost of the namespace and the name in its username byoh:host:<namespace>:<name>", userName, verb, name)
+	}
+	registrationIDDeniedMessage := func(userName, verb, name string) string {
+		return fmt.Sprintf("%s cannot %s ByoHost default/%s: a member of byoh:hosts can update the status of only the ByoHost of the namespace, name, and registration ID in its username byoh:host:<namespace>:<name>:<registrationID>", userName, verb, name)
 	}
 	notHosts := []TableEntry{
 		Entry("an administrator", v1.UserInfo{Username: "kubernetes-admin", Groups: []string{"kubeadm:cluster-admins", "system:authenticated"}}),
@@ -73,10 +87,53 @@ var _ = Describe("ByohostWebhook/Unit", func() {
 		Entry("a username of two parts", v1.UserInfo{Username: "system:admin"}),
 	}
 
+	Context("HostUsernameWithRegistrationID", func() {
+		It("Should return the legacy username when registrationID is empty", func() {
+			Expect(HostUsernameWithRegistrationID("default", "host1", "")).To(Equal("byoh:host:default:host1"))
+		})
+
+		It("Should append the registrationID when non-empty", func() {
+			Expect(HostUsernameWithRegistrationID("default", "host1", "abcd1234")).To(Equal("byoh:host:default:host1:abcd1234"))
+		})
+	})
+
 	Context("When ByoHost gets a request to update the status of it", func() {
 		It("Should allow the request from the agent of the host", func() {
 			resp := v.Handle(context.TODO(), newRequest(admissionv1.Update, "status", newByoHost("host1"), agent("byoh:host:default:host1")))
 			Expect(resp.AdmissionResponse.Allowed).To(BeTrue())
+		})
+
+		It("Should reject a registration-ID-suffixed username when spec.registrationID is empty", func() {
+			resp := v.Handle(context.TODO(), newRequest(admissionv1.Update, "status", newByoHost("host1"), agent("byoh:host:default:host1:abcd1234")))
+			Expect(resp.AdmissionResponse.Allowed).To(BeFalse())
+			Expect(resp.AdmissionResponse.Result.Message).To(Equal(nameDeniedMessage("byoh:host:default:host1:abcd1234", updateStatusVerb, "host1")))
+		})
+
+		Context("when spec.registrationID is set", func() {
+			newRegisteredByoHost := func(name, registrationID string) *ByoHost {
+				byoHost := newByoHost(name)
+				byoHost.Spec.RegistrationID = registrationID
+				return byoHost
+			}
+
+			It("Should allow the request from the agent with the matching registration ID", func() {
+				resp := v.Handle(context.TODO(), newRequest(admissionv1.Update, "status", newRegisteredByoHost("host1", "abcd1234"), agent("byoh:host:default:host1:abcd1234")))
+				Expect(resp.AdmissionResponse.Allowed).To(BeTrue())
+			})
+
+			DescribeTable("Should reject the request from an agent with a legacy or mismatched identity",
+				func(userName, name string) {
+					resp := v.Handle(context.TODO(), newRequest(admissionv1.Update, "status", newRegisteredByoHost(name, "abcd1234"), agent(userName)))
+					Expect(resp.AdmissionResponse.Allowed).To(BeFalse())
+					Expect(resp.AdmissionResponse.Result.Message).To(Equal(registrationIDDeniedMessage(userName, updateStatusVerb, name)))
+				},
+				Entry("legacy username without registration ID", "byoh:host:default:host1", "host1"),
+				Entry("different registration ID", "byoh:host:default:host1:efgh5678", "host1"),
+				Entry("registration ID prefix", "byoh:host:default:host1:abcd123", "host1"),
+				Entry("registration ID with extra suffix", "byoh:host:default:host1:abcd12345", "host1"),
+				Entry("another host with same registration ID", "byoh:host:default:host2:abcd1234", "host1"),
+				Entry("another namespace with same registration ID", "byoh:host:other:host1:abcd1234", "host1"),
+			)
 		})
 
 		DescribeTable("Should reject the request from an agent of another host",
@@ -149,6 +206,16 @@ var _ = Describe("ByohostWebhook/Unit", func() {
 			Expect(resp.AdmissionResponse.Result.Message).To(Equal("byoh:host:default:host1 cannot update ByoHost default/host1: a member of byoh:hosts can update only the status of a ByoHost"))
 		})
 
+		It("Should reject the request from an agent with a registration ID trying to modify spec.registrationID", func() {
+			oldByoHost := newByoHost("host1")
+			oldByoHost.Spec.RegistrationID = "abcd1234"
+			updatedByoHost := oldByoHost.DeepCopy()
+			updatedByoHost.Spec.RegistrationID = "efgh5678"
+			resp := v.Handle(context.TODO(), newUpdateRequest("", oldByoHost, updatedByoHost, agent("byoh:host:default:host1:abcd1234")))
+			Expect(resp.AdmissionResponse.Allowed).To(BeFalse())
+			Expect(resp.AdmissionResponse.Result.Message).To(Equal("byoh:host:default:host1:abcd1234 cannot update ByoHost default/host1: a member of byoh:hosts can update only the status of a ByoHost"))
+		})
+
 		DescribeTable("Should leave the request from a user that is not a member of byoh:hosts to RBAC",
 			func(user v1.UserInfo) {
 				resp := v.Handle(context.TODO(), newRequest(admissionv1.Update, "", newByoHost("host1"), user))
@@ -156,6 +223,36 @@ var _ = Describe("ByohostWebhook/Unit", func() {
 			},
 			notHosts,
 		)
+
+		It("Should allow a non-host user to set spec.registrationID on an unmigrated ByoHost", func() {
+			oldByoHost := newByoHost("host1")
+			updatedByoHost := oldByoHost.DeepCopy()
+			updatedByoHost.Spec.RegistrationID = "abcd1234"
+			admin := v1.UserInfo{Username: "kubernetes-admin", Groups: []string{"kubeadm:cluster-admins", "system:authenticated"}}
+			resp := v.Handle(context.TODO(), newUpdateRequest("", oldByoHost, updatedByoHost, admin))
+			Expect(resp.AdmissionResponse.Allowed).To(BeTrue())
+		})
+
+		It("Should allow a non-host user to rotate spec.registrationID to another non-empty value", func() {
+			oldByoHost := newByoHost("host1")
+			oldByoHost.Spec.RegistrationID = "abcd1234"
+			updatedByoHost := oldByoHost.DeepCopy()
+			updatedByoHost.Spec.RegistrationID = "efgh5678"
+			admin := v1.UserInfo{Username: "kubernetes-admin", Groups: []string{"kubeadm:cluster-admins", "system:authenticated"}}
+			resp := v.Handle(context.TODO(), newUpdateRequest("", oldByoHost, updatedByoHost, admin))
+			Expect(resp.AdmissionResponse.Allowed).To(BeTrue())
+		})
+
+		It("Should reject clearing spec.registrationID once set", func() {
+			oldByoHost := newByoHost("host1")
+			oldByoHost.Spec.RegistrationID = "abcd1234"
+			updatedByoHost := oldByoHost.DeepCopy()
+			updatedByoHost.Spec.RegistrationID = ""
+			admin := v1.UserInfo{Username: "kubernetes-admin", Groups: []string{"kubeadm:cluster-admins", "system:authenticated"}}
+			resp := v.Handle(context.TODO(), newUpdateRequest("", oldByoHost, updatedByoHost, admin))
+			Expect(resp.AdmissionResponse.Allowed).To(BeFalse())
+			Expect(resp.AdmissionResponse.Result.Message).To(Equal("cannot clear spec.registrationID of ByoHost default/host1 once set"))
+		})
 	})
 
 	Context("When ByoHost gets a request to delete it", func() {

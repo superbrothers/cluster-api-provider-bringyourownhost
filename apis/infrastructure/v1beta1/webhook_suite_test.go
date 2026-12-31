@@ -54,6 +54,11 @@ var (
 	// default, which a test lets use more verbs with RBAC than the agents, to
 	// check the webhook alone.
 	Host3K8sClient client.Client
+
+	// RegisteredHost1K8sClient and RegisteredHost1RotatedK8sClient are clients
+	// of host1 in the namespace default authenticating with registration IDs.
+	RegisteredHost1K8sClient        client.Client
+	RegisteredHost1RotatedK8sClient client.Client
 )
 
 func TestAPIs(t *testing.T) {
@@ -177,6 +182,22 @@ var _ = BeforeSuite(func() {
 	}, nil)
 	Expect(err).NotTo(HaveOccurred())
 	Host3K8sClient, err = client.New(host3.Config(), client.Options{Scheme: scheme.Scheme})
+	Expect(err).NotTo(HaveOccurred())
+
+	registeredHost1, err := testEnv.ControlPlane.AddUser(envtest.User{
+		Name:   "byoh:host:default:host1:abcd1234",
+		Groups: []string{"byoh:hosts"},
+	}, nil)
+	Expect(err).NotTo(HaveOccurred())
+	RegisteredHost1K8sClient, err = client.New(registeredHost1.Config(), client.Options{Scheme: scheme.Scheme})
+	Expect(err).NotTo(HaveOccurred())
+
+	registeredHost1Rotated, err := testEnv.ControlPlane.AddUser(envtest.User{
+		Name:   "byoh:host:default:host1:efgh5678",
+		Groups: []string{"byoh:hosts"},
+	}, nil)
+	Expect(err).NotTo(HaveOccurred())
+	RegisteredHost1RotatedK8sClient, err = client.New(registeredHost1Rotated.Config(), client.Options{Scheme: scheme.Scheme})
 	Expect(err).NotTo(HaveOccurred())
 
 	mgr.GetWebhookServer().Register("/validate-infrastructure-cluster-x-k8s-io-v1beta1-byohost", &webhook.Admission{Handler: byohv1beta1.NewByoHostValidator(scheme.Scheme)})
