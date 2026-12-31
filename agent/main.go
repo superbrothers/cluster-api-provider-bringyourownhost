@@ -18,6 +18,7 @@ import (
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/agent/registration"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/agent/version"
 	infrastructurev1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
+	"github.com/superbrothers/cluster-api-provider-bringyourownhost/common/bootstraptoken"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/feature"
 	certv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -229,11 +230,11 @@ func main() {
 // namespace and the host name, with the bootstrap kubeconfig.
 func handleBootstrapFlow(logger logr.Logger, namespace, hostName string) error {
 	logger.Info("initiated bootstrap kubeconfig flow")
-	bootstrapClientConfig, err := registration.LoadRESTClientConfig(bootstrapKubeConfig)
+	bootstrapClientConfig, registrationID, err := registration.LoadBootstrapConfig(bootstrapKubeConfig)
 	if err != nil {
 		return fmt.Errorf("client config load failed: %v", err)
 	}
-	byohCSR, err := registration.NewByohCSR(bootstrapClientConfig, logger, certExpiryDuration)
+	byohCSR, err := registration.NewByohCSR(bootstrapClientConfig, logger, certExpiryDuration, registrationID)
 	if err != nil {
 		return fmt.Errorf("ByohCSR intialization failed: %v", err)
 	}
@@ -266,10 +267,22 @@ func startCertificateRenewal(ctx context.Context, logger logr.Logger, config *re
 	// The identity cannot change with a renewal: ByoAdmission approves only the
 	// CSR of a host for itself. Without this check, the agent would request a
 	// certificate of the new identity again and again.
-	if commonName, want := current.Leaf.Subject.CommonName, infrastructurev1beta1.HostUsername(namespace, hostName); commonName != want {
-		return fmt.Errorf("the certificate of the host is for %q, not for %q of --namespace and the hostname; register the host again to change them", commonName, want)
+	registrationID, err := registration.ParseHostCertificateCommonName(current.Leaf.Subject.CommonName, namespace, hostName)
+	if err != nil {
+		return err
 	}
-	manager, err := registration.NewCertificateManager(ctx, config, store, namespace, hostName, certExpiryDuration)
+	if registrationID == "" {
+		// Existing certificate uses the legacy CN without a registration ID.
+		// Generate a new registration ID for the renewal template; client-go's
+		// certificate.Manager detects the CN mismatch and immediately triggers
+		// a migration renewal CSR.
+		registrationID, err = bootstraptoken.GenerateRegistrationID()
+		if err != nil {
+			return fmt.Errorf("failed to generate registration ID for certificate migration: %w", err)
+		}
+		logger.Info("Legacy host certificate detected; triggering immediate migration renewal", "registrationID", registrationID)
+	}
+	manager, err := registration.NewCertificateManager(ctx, config, store, namespace, hostName, registrationID, certExpiryDuration)
 	if err != nil {
 		return fmt.Errorf("failed to create the certificate manager: %w", err)
 	}

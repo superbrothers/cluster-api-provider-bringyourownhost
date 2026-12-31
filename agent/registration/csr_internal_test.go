@@ -15,17 +15,18 @@ import (
 var _ = Describe("Registration", func() {
 	Context("When generateCSR is called", func() {
 		var (
-			hostName = "test-host"
+			hostName       = "test-host"
+			registrationID = "0123456789abcdef"
 		)
 		It("should return error if Private Key is not valid", func() {
-			certData, err := generateCSR("test-namespace", hostName, &rsa.PrivateKey{})
+			certData, err := generateCSR("test-namespace", hostName, registrationID, &rsa.PrivateKey{})
 			Expect(err).Should(HaveOccurred())
 			Expect(certData).To(BeNil())
 		})
 		It("should return csrData with the correct arguments", func() {
 			privateKeyData, err := rsa.GenerateKey(rand.Reader, 2048)
 			Expect(err).Should(Not(HaveOccurred()))
-			certData, err := generateCSR("test-namespace", hostName, privateKeyData)
+			certData, err := generateCSR("test-namespace", hostName, registrationID, privateKeyData)
 			Expect(err).Should(Not(HaveOccurred()))
 			Expect(certData).ToNot(BeNil())
 		})

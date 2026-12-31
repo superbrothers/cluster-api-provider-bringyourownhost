@@ -13,10 +13,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
 	infrastructurev1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
+	"github.com/superbrothers/cluster-api-provider-bringyourownhost/common/bootstraptoken"
 	certv1 "k8s.io/api/certificates/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,11 +33,11 @@ import (
 )
 
 const (
-	// ExpirationSeconds defines the expiry time for Certificates
-	// which is currently set to 1 year aligned with kubeadm defaults.
-	ExpirationSeconds = 86400 * 365
+	// ExpirationSeconds defines the default expiry time for host certificates
+	// (90 days).
+	ExpirationSeconds = 86400 * 90
 	// ByoAdmission approves only the CSRs of this organization, with the
-	// common name infrastructurev1beta1.HostUsername.
+	// common name infrastructurev1beta1.HostUsernameWithRegistrationID.
 	ByohCSROrg        = infrastructurev1beta1.HostsGroup
 	DefaultConfigPath = ".byoh/config"
 	// CertificateDirName is the directory next to the kubeconfig of the host
@@ -64,10 +66,15 @@ type ByohCSR struct {
 	configPath            string
 	logger                logr.Logger
 	expiryDuration        time.Duration
+	registrationID        string
 }
 
-// NewByohCSR returns a ByohCSR instance
-func NewByohCSR(bootstrapClientConfig *restclient.Config, logger logr.Logger, expiryDurationInSeconds int64) (*ByohCSR, error) {
+// NewByohCSR returns a ByohCSR instance for initial host registration with the
+// given registration ID.
+func NewByohCSR(bootstrapClientConfig *restclient.Config, logger logr.Logger, expiryDurationInSeconds int64, registrationID string) (*ByohCSR, error) {
+	if !infrastructurev1beta1.IsValidRegistrationID(registrationID) {
+		return nil, fmt.Errorf("registration ID %q is not valid", registrationID)
+	}
 	bootstrapClient, err := clientset.NewForConfig(bootstrapClientConfig)
 	if err != nil {
 		return nil, err
@@ -78,6 +85,7 @@ func NewByohCSR(bootstrapClientConfig *restclient.Config, logger logr.Logger, ex
 		configPath:            GetBYOHConfigPath(),
 		logger:                logger,
 		expiryDuration:        time.Duration(expiryDurationInSeconds) * time.Second,
+		registrationID:        registrationID,
 	}, nil
 }
 
@@ -127,6 +135,9 @@ func (bcsr *ByohCSR) RequestBYOHClientCert(namespace, hostname string) (string, 
 	if hostname == "" {
 		return "", "", fmt.Errorf("hostname is not valid")
 	}
+	if !infrastructurev1beta1.IsValidRegistrationID(bcsr.registrationID) {
+		return "", "", fmt.Errorf("registration ID %q is not valid", bcsr.registrationID)
+	}
 	keyData, err := keyutil.MakeEllipticPrivateKeyPEM()
 	if err != nil {
 		return "", "", fmt.Errorf("failed to generate a private key: %w", err)
@@ -136,7 +147,7 @@ func (bcsr *ByohCSR) RequestBYOHClientCert(namespace, hostname string) (string, 
 		return "", "", fmt.Errorf("invalid private key for certificate request: %v", err)
 	}
 	bcsr.PrivateKey = keyData
-	csrData, err := generateCSR(namespace, hostname, privateKey)
+	csrData, err := generateCSR(namespace, hostname, bcsr.registrationID, privateKey)
 	if err != nil {
 		return "", "", fmt.Errorf("error generating csr %s, err=%v", hostname, err)
 	}
@@ -162,19 +173,19 @@ func (bcsr *ByohCSR) RequestBYOHClientCert(namespace, hostname string) (string, 
 }
 
 // hostCertificateTemplate returns the template of the certificate requests of
-// the host of the namespace and the host name.
-func hostCertificateTemplate(namespace, hostname string) *x509.CertificateRequest {
+// the host of the namespace, host name, and registration ID.
+func hostCertificateTemplate(namespace, hostname, registrationID string) *x509.CertificateRequest {
 	return &x509.CertificateRequest{
 		Subject: pkix.Name{
-			CommonName:   infrastructurev1beta1.HostUsername(namespace, hostname),
+			CommonName:   infrastructurev1beta1.HostUsernameWithRegistrationID(namespace, hostname, registrationID),
 			Organization: []string{ByohCSROrg},
 		},
 	}
 }
 
-func generateCSR(namespace, hostname string, privKey interface{}) ([]byte, error) {
+func generateCSR(namespace, hostname, registrationID string, privKey interface{}) ([]byte, error) {
 	// Generate the CSR bytes
-	csrData, err := x509.CreateCertificateRequest(rand.Reader, hostCertificateTemplate(namespace, hostname), privKey)
+	csrData, err := x509.CreateCertificateRequest(rand.Reader, hostCertificateTemplate(namespace, hostname, registrationID), privKey)
 	if err != nil {
 		return nil, err
 	}
@@ -183,6 +194,21 @@ func generateCSR(namespace, hostname string, privKey interface{}) ([]byte, error
 		Bytes: csrData,
 	}
 	return pem.EncodeToMemory(csrPemBlock), nil
+}
+
+// ParseHostCertificateCommonName validates that commonName belongs to the host
+// of the given namespace and hostName. It accepts both the legacy format
+// (byoh:host:<namespace>:<hostName>, returning an empty registrationID) and the
+// registration-ID format (byoh:host:<namespace>:<hostName>:<registrationID>).
+func ParseHostCertificateCommonName(commonName, namespace, hostName string) (string, error) {
+	legacy := infrastructurev1beta1.HostUsername(namespace, hostName)
+	if commonName == legacy {
+		return "", nil
+	}
+	if regID, ok := strings.CutPrefix(commonName, legacy+":"); ok && infrastructurev1beta1.IsValidRegistrationID(regID) {
+		return regID, nil
+	}
+	return "", fmt.Errorf("the certificate of the host is for %q, not for %q (or with a valid registration ID) of --namespace and the hostname; register the host again to change them", commonName, legacy)
 }
 
 // NewCertificateStore returns the store of the certificates of the host, in
@@ -205,18 +231,22 @@ func UsesCertificateStore(config *restclient.Config, store certificate.FileStore
 }
 
 // NewCertificateManager returns a manager that renews the certificate of the
-// host of the namespace and the host name in the store, as the kubelet does:
-// at a random time between 70% and 90% of the validity of the certificate,
-// it creates a CSR with a new private key with the client config, which
-// authenticates with the certificate of the host, and keeps the issued
-// certificate in the store.
-func NewCertificateManager(ctx context.Context, config *restclient.Config, store certificate.Store, namespace, hostName string, expiryDurationInSeconds int64) (certificate.Manager, error) {
+// host of the namespace, host name, and registration ID in the store, as the
+// kubelet does: at a random time between 70% and 90% of the validity of the
+// certificate (or immediately when the current certificate's CN differs from
+// the template, such as when migrating from a legacy certificate), it creates a
+// CSR with a new private key with the client config, which authenticates with
+// the certificate of the host, and keeps the issued certificate in the store.
+func NewCertificateManager(ctx context.Context, config *restclient.Config, store certificate.Store, namespace, hostName, registrationID string, expiryDurationInSeconds int64) (certificate.Manager, error) {
+	if !infrastructurev1beta1.IsValidRegistrationID(registrationID) {
+		return nil, fmt.Errorf("registration ID %q is not valid", registrationID)
+	}
 	expiryDuration := time.Duration(expiryDurationInSeconds) * time.Second
 	return certificate.NewManager(&certificate.Config{
 		ClientsetFn: func(*tls.Certificate) (clientset.Interface, error) {
 			return clientset.NewForConfig(config)
 		},
-		Template:                     hostCertificateTemplate(namespace, hostName),
+		Template:                     hostCertificateTemplate(namespace, hostName, registrationID),
 		SignerName:                   certv1.KubeAPIServerClientSignerName,
 		RequestedCertificateLifetime: &expiryDuration,
 		Usages:                       []certv1.KeyUsage{certv1.UsageClientAuth},
@@ -224,6 +254,34 @@ func NewCertificateManager(ctx context.Context, config *restclient.Config, store
 		Name:                         CertificatePairName,
 		Ctx:                          &ctx,
 	})
+}
+
+// LoadBootstrapConfig loads the bootstrap kubeconfig at kubeconfigPath,
+// returning both the flattened *restclient.Config and the required registration
+// ID from the kubeconfig context extension.
+func LoadBootstrapConfig(kubeconfigPath string) (*restclient.Config, string, error) {
+	loader := &clientcmd.ClientConfigLoadingRules{ExplicitPath: kubeconfigPath}
+	loadedConfig, err := loader.Load()
+	if err != nil {
+		return nil, "", err
+	}
+	restConfig, err := clientcmd.NewNonInteractiveClientConfig(
+		*loadedConfig,
+		loadedConfig.CurrentContext,
+		&clientcmd.ConfigOverrides{},
+		loader,
+	).ClientConfig()
+	if err != nil {
+		return nil, "", err
+	}
+	registrationID, err := bootstraptoken.RegistrationIDFromKubeconfig(loadedConfig)
+	if err != nil {
+		return nil, "", err
+	}
+	if !infrastructurev1beta1.IsValidRegistrationID(registrationID) {
+		return nil, "", fmt.Errorf("bootstrap kubeconfig is missing a valid registration ID")
+	}
+	return restConfig, registrationID, nil
 }
 
 // LoadRESTClientConfig is to create an instance of *restclient.Config from

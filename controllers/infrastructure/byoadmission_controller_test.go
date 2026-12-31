@@ -1175,6 +1175,80 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(updatedCSR.Status.Conditions).To(BeEmpty())
 		})
+
+		It("should revoke old certificate access with 403 Forbidden after re-registration and after migration from legacy identity", func() {
+			roleYAML, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", "byohost_editor_role.yaml"))
+			Expect(err).NotTo(HaveOccurred())
+			obj, _, err := scheme.Codecs.UniversalDeserializer().Decode(roleYAML, nil, nil)
+			Expect(err).NotTo(HaveOccurred())
+			clusterRole, ok := obj.(*rbacv1.ClusterRole)
+			Expect(ok).To(BeTrue())
+			clusterRole.Name = "byoh-byohost-editor-role"
+			if err = k8sClientUncached.Create(ctx, clusterRole); err != nil {
+				Expect(apierrors.IsAlreadyExists(err)).To(BeTrue(), "%v", err)
+			} else {
+				DeferCleanup(func() {
+					Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, clusterRole))).To(Succeed())
+				})
+			}
+
+			impersonateHost := func(userName string) client.Client {
+				c := rest.CopyConfig(cfg)
+				c.Impersonate = rest.ImpersonationConfig{
+					UserName: userName,
+					Groups:   hostGroups,
+				}
+				cli, cliErr := client.New(c, client.Options{Scheme: scheme.Scheme})
+				Expect(cliErr).NotTo(HaveOccurred())
+				return cli
+			}
+
+			hostKey := types.NamespacedName{Namespace: hostNamespace, Name: hostName}
+
+			// 1. Start with an unmigrated host and legacy RoleBinding.
+			legacyHost := &infrastructurev1beta1.ByoHost{ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: hostNamespace}}
+			Expect(k8sClientUncached.Create(ctx, legacyHost)).To(Succeed())
+			legacyRB := &rbacv1.RoleBinding{
+				ObjectMeta: v1.ObjectMeta{Name: rbKey.Name, Namespace: rbKey.Namespace},
+				RoleRef: rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName,
+					Kind:     "ClusterRole",
+					Name:     "byoh-byohost-editor-role",
+				},
+				Subjects: []rbacv1.Subject{{
+					APIGroup: rbacv1.GroupName,
+					Kind:     rbacv1.UserKind,
+					Name:     legacyHostUser,
+				}},
+			}
+			Expect(k8sClientUncached.Create(ctx, legacyRB)).To(Succeed())
+			WaitForObjectsToBePopulatedInCache(legacyHost, legacyRB)
+
+			legacyClient := impersonateHost(legacyHostUser)
+			Expect(legacyClient.Get(ctx, hostKey, &infrastructurev1beta1.ByoHost{})).To(Succeed())
+
+			// 2. Auto-migrate via renewal CSR to newRegistrationID; legacy username gets 403 Forbidden.
+			migratedUser := infrastructurev1beta1.HostUsernameWithRegistrationID(hostNamespace, hostName, newRegistrationID)
+			csr := reconcileCSR(builder.CertificateSigningRequest(renewalCSRName, migratedUser, infrastructurev1beta1.HostsGroup, 2048).
+				WithRequester(legacyHostUser, hostGroups...).
+				WithUsages(certv1.UsageDigitalSignature, certv1.UsageClientAuth))
+			Expect(csr.Status.Conditions).To(ConsistOf(approved))
+
+			migratedClient := impersonateHost(migratedUser)
+			Expect(apierrors.IsForbidden(legacyClient.Get(ctx, hostKey, &infrastructurev1beta1.ByoHost{}))).To(BeTrue())
+			Expect(migratedClient.Get(ctx, hostKey, &infrastructurev1beta1.ByoHost{})).To(Succeed())
+
+			// 3. Re-register with a new bootstrap token (registrationID); previous migrated username gets 403 Forbidden.
+			WaitForObjectToBeUpdatedInCache(legacyHost, func(object client.Object) bool {
+				return object.(*infrastructurev1beta1.ByoHost).Spec.RegistrationID == newRegistrationID
+			})
+			reRegCSR := reconcileCSR(hostCSR())
+			Expect(reRegCSR.Status.Conditions).To(ConsistOf(approved))
+
+			reRegClient := impersonateHost(hostUser)
+			Expect(apierrors.IsForbidden(migratedClient.Get(ctx, hostKey, &infrastructurev1beta1.ByoHost{}))).To(BeTrue())
+			Expect(reRegClient.Get(ctx, hostKey, &infrastructurev1beta1.ByoHost{})).To(Succeed())
+		})
 	})
 
 	Context("When enforcing the CSR creation ValidatingAdmissionPolicy", func() {

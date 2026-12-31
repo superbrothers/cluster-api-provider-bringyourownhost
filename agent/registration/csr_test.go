@@ -35,11 +35,82 @@ var _ = Describe("CSR Registration", func() {
 		ctx                = context.TODO()
 		hostName           = "test-host"
 		namespace          = "test-namespace"
+		registrationID     = "0123456789abcdef"
+		newRegistrationID  = "fedcba9876543210"
 		fileDir            string
 		certExpiryDuration = int64((time.Hour * 24).Seconds())
 	)
+	It("should default ExpirationSeconds to 90 days", func() {
+		Expect(registration.ExpirationSeconds).To(Equal(86400 * 90))
+	})
+
+	Context("When validating existing host certificate common names", func() {
+		It("should accept both legacy and ID-suffixed CNs and reject invalid ones", func() {
+			regID, err := registration.ParseHostCertificateCommonName(
+				infrastructurev1beta1.HostUsername(namespace, hostName),
+				namespace,
+				hostName,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(regID).To(BeEmpty())
+
+			regID, err = registration.ParseHostCertificateCommonName(
+				infrastructurev1beta1.HostUsernameWithRegistrationID(namespace, hostName, registrationID),
+				namespace,
+				hostName,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(regID).To(Equal(registrationID))
+
+			_, err = registration.ParseHostCertificateCommonName(
+				infrastructurev1beta1.HostUsername("other-ns", hostName),
+				namespace,
+				hostName,
+			)
+			Expect(err).To(HaveOccurred())
+
+			_, err = registration.ParseHostCertificateCommonName(
+				infrastructurev1beta1.HostUsername(namespace, "other-host"),
+				namespace,
+				hostName,
+			)
+			Expect(err).To(HaveOccurred())
+
+			_, err = registration.ParseHostCertificateCommonName(
+				infrastructurev1beta1.HostUsername(namespace, hostName)+":BAD!",
+				namespace,
+				hostName,
+			)
+			Expect(err).To(HaveOccurred())
+		})
+	})
+
 	Context("When bootstrap kubeconfig is provided", func() {
 		testDatabootstrapValid := []byte(`
+apiVersion: v1
+kind: Config
+clusters:
+- cluster:
+    certificate-authority-data: VGVzdA==
+    server: https://cluster-a.com
+  name: cluster-a
+contexts:
+- context:
+    cluster: cluster-a
+    extensions:
+    - extension:
+        registrationID: 0123456789abcdef
+      name: byoh.infrastructure.cluster.x-k8s.io/registration
+    namespace: ns-a
+    user: user-a
+  name: context-a
+current-context: context-a
+users:
+- name: user-a
+  user:
+    token: mytoken-a
+`)
+		testDatabootstrapMissingRegID := []byte(`
 apiVersion: v1
 kind: Config
 clusters:
@@ -135,27 +206,45 @@ users:
 			Expect(err).ToNot(HaveOccurred())
 		})
 
+		It("should return error if registration ID is invalid", func() {
+			_, err := registration.NewByohCSR(cfg, logr.Discard(), certExpiryDuration, "")
+			Expect(err).To(HaveOccurred())
+			_, err = registration.NewByohCSR(cfg, logr.Discard(), certExpiryDuration, "INVALID!")
+			Expect(err).To(HaveOccurred())
+		})
 		It("should return error if hostname is invalid", func() {
-			CSRRegistrar, err := registration.NewByohCSR(cfg, logr.Discard(), certExpiryDuration)
+			CSRRegistrar, err := registration.NewByohCSR(cfg, logr.Discard(), certExpiryDuration, registrationID)
 			Expect(err).ShouldNot(HaveOccurred())
 			_, _, err = CSRRegistrar.RequestBYOHClientCert(namespace, "")
 			Expect(err).To(MatchError("hostname is not valid"))
 		})
 		It("should return error if namespace is invalid", func() {
-			CSRRegistrar, err := registration.NewByohCSR(cfg, logr.Discard(), certExpiryDuration)
+			CSRRegistrar, err := registration.NewByohCSR(cfg, logr.Discard(), certExpiryDuration, registrationID)
 			Expect(err).ShouldNot(HaveOccurred())
 			_, _, err = CSRRegistrar.RequestBYOHClientCert("", hostName)
 			Expect(err).To(MatchError("namespace is not valid"))
 		})
-		It("should return client config if bootstrap kubeconfig is valid", func() {
+		It("should return client config and registration ID if bootstrap kubeconfig is valid", func() {
 			fileboot, err := os.CreateTemp(fileDir, "bootstrapkubeconfig")
 			Expect(err).ShouldNot(HaveOccurred())
 			err = os.WriteFile(fileboot.Name(), testDatabootstrapValid, os.FileMode(0755))
 			Expect(err).ShouldNot(HaveOccurred())
-			restConfig, err := registration.LoadRESTClientConfig(fileboot.Name())
+			restConfig, regID, err := registration.LoadBootstrapConfig(fileboot.Name())
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(restConfig).ToNot(BeNil())
 			Expect(restConfig.Host).To(Equal("https://cluster-a.com"))
+			Expect(regID).To(Equal(registrationID))
+		})
+		It("should fail closed if bootstrap kubeconfig is missing registration ID", func() {
+			fileboot, err := os.CreateTemp(fileDir, "bootstrapkubeconfig")
+			Expect(err).ShouldNot(HaveOccurred())
+			err = os.WriteFile(fileboot.Name(), testDatabootstrapMissingRegID, os.FileMode(0755))
+			Expect(err).ShouldNot(HaveOccurred())
+			restConfig, regID, err := registration.LoadBootstrapConfig(fileboot.Name())
+			Expect(err).Should(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("missing a valid registration ID"))
+			Expect(restConfig).To(BeNil())
+			Expect(regID).To(BeEmpty())
 		})
 		It("should return error if bootstrap kubeconfig is invalid", func() {
 			fileboot, err := os.CreateTemp(fileDir, "bootstrapkubeconfig")
@@ -166,8 +255,8 @@ users:
 			Expect(err).Should(HaveOccurred())
 			Expect(restConfig).To(BeNil())
 		})
-		It("should create csr if bootstrap kubeconfig is valid", func() {
-			CSRRegistrar, err := registration.NewByohCSR(cfg, logr.Discard(), certExpiryDuration)
+		It("should create csr with registration ID if bootstrap kubeconfig is valid", func() {
+			CSRRegistrar, err := registration.NewByohCSR(cfg, logr.Discard(), certExpiryDuration, registrationID)
 			Expect(err).ShouldNot(HaveOccurred())
 			name, _, err := CSRRegistrar.RequestBYOHClientCert(namespace, hostName)
 			Expect(err).NotTo(HaveOccurred())
@@ -183,11 +272,11 @@ users:
 			Expect(pemData).ToNot(Equal(nil))
 			csr, err := x509.ParseCertificateRequest(pemData.Bytes)
 			Expect(err).ToNot(HaveOccurred())
-			Expect(csr.Subject.CommonName).To(Equal(infrastructurev1beta1.HostUsername(namespace, hostName)))
+			Expect(csr.Subject.CommonName).To(Equal(infrastructurev1beta1.HostUsernameWithRegistrationID(namespace, hostName, registrationID)))
 			Expect(csr.Subject.Organization[0]).To(Equal("byoh:hosts"))
 		})
 		It("should create a CSR of a new name with a new private key for each request", func() {
-			CSRRegistrar, err := registration.NewByohCSR(cfg, logr.Discard(), certExpiryDuration)
+			CSRRegistrar, err := registration.NewByohCSR(cfg, logr.Discard(), certExpiryDuration, registrationID)
 			Expect(err).ShouldNot(HaveOccurred())
 			firstName, _, err := CSRRegistrar.RequestBYOHClientCert(namespace, hostName)
 			Expect(err).NotTo(HaveOccurred())
@@ -199,7 +288,7 @@ users:
 		})
 		It("should timeout if the CSR is not approved", func() {
 			registration.CSRApprovalTimeout = time.Second * 5
-			CSRRegistrar, err := registration.NewByohCSR(cfg, klog.Background(), certExpiryDuration)
+			CSRRegistrar, err := registration.NewByohCSR(cfg, klog.Background(), certExpiryDuration, registrationID)
 			Expect(err).ShouldNot(HaveOccurred())
 			err = CSRRegistrar.BootstrapKubeconfig(namespace, hostName)
 			Expect(err).Should(HaveOccurred())
@@ -208,7 +297,7 @@ users:
 		It("should return error if not able to write kubeconfig", func() {
 			go issueCertificate()
 			registration.ConfigPath = "/non-existent-mount/config"
-			CSRRegistrar, err := registration.NewByohCSR(cfg, klog.Background(), certExpiryDuration)
+			CSRRegistrar, err := registration.NewByohCSR(cfg, klog.Background(), certExpiryDuration, registrationID)
 			Expect(err).ShouldNot(HaveOccurred())
 			err = CSRRegistrar.BootstrapKubeconfig(namespace, hostName)
 			Expect(err).Should(HaveOccurred())
@@ -216,7 +305,7 @@ users:
 		})
 		It("should keep the certificate in the store and write the kubeconfig that refers to it if csr is approved", func() {
 			go issueCertificate()
-			CSRRegistrar, err := registration.NewByohCSR(cfg, klog.Background(), certExpiryDuration)
+			CSRRegistrar, err := registration.NewByohCSR(cfg, klog.Background(), certExpiryDuration, registrationID)
 			Expect(err).ShouldNot(HaveOccurred())
 			err = CSRRegistrar.BootstrapKubeconfig(namespace, hostName)
 			Expect(err).ShouldNot(HaveOccurred())
@@ -227,7 +316,7 @@ users:
 			Expect(store.CurrentPath()).To(Equal(filepath.Join(fileDir, "pki", "byoh-client-current.pem")))
 			current, err := store.Current()
 			Expect(err).ShouldNot(HaveOccurred())
-			Expect(current.Leaf.Subject.CommonName).To(Equal(infrastructurev1beta1.HostUsername(namespace, hostName)))
+			Expect(current.Leaf.Subject.CommonName).To(Equal(infrastructurev1beta1.HostUsernameWithRegistrationID(namespace, hostName, registrationID)))
 			info, err := os.Stat(store.CurrentPath())
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(info.Mode().Perm()).To(Equal(os.FileMode(0600)))
@@ -242,7 +331,7 @@ users:
 		})
 		It("should use the renewed certificate in the store without a restart", func() {
 			go issueCertificate()
-			CSRRegistrar, err := registration.NewByohCSR(cfg, klog.Background(), certExpiryDuration)
+			CSRRegistrar, err := registration.NewByohCSR(cfg, klog.Background(), certExpiryDuration, registrationID)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(CSRRegistrar.BootstrapKubeconfig(namespace, hostName)).To(Succeed())
 			store, err := registration.NewCertificateStore(logr.Discard())
@@ -319,7 +408,7 @@ users:
 				Expect(k8sClientSet.RbacV1().ClusterRoleBindings().Delete(ctx, clusterRoleBinding.Name, metav1.DeleteOptions{})).To(Succeed())
 			})
 
-			hostUser := infrastructurev1beta1.HostUsername(namespace, hostName)
+			hostUser := infrastructurev1beta1.HostUsernameWithRegistrationID(namespace, hostName, registrationID)
 			host, err := testEnv.AddUser(envtest.User{Name: hostUser, Groups: []string{infrastructurev1beta1.HostsGroup}}, cfg)
 			Expect(err).ShouldNot(HaveOccurred())
 
@@ -335,7 +424,7 @@ users:
 
 			managerCtx, cancel := context.WithCancel(ctx)
 			DeferCleanup(cancel)
-			manager, err := registration.NewCertificateManager(managerCtx, host.Config(), store, namespace, hostName, certExpiryDuration)
+			manager, err := registration.NewCertificateManager(managerCtx, host.Config(), store, namespace, hostName, registrationID, certExpiryDuration)
 			Expect(err).ShouldNot(HaveOccurred())
 			manager.Start()
 
@@ -390,6 +479,86 @@ users:
 				return current.Leaf.Raw, nil
 			}, 10*time.Second).Should(Equal(issued.Bytes))
 			Expect(store.CurrentPath()).To(Equal(filepath.Join(fileDir, "pki", "byoh-client-current.pem")))
+		})
+
+		It("should immediately trigger a migration renewal CSR when the existing certificate has a legacy CN", func() {
+			clusterRole := &rbacv1.ClusterRole{}
+			readRBAC(clusterRole, "byoh_csr_creator_clusterrole.yaml")
+			_, err := k8sClientSet.RbacV1().ClusterRoles().Create(ctx, clusterRole, metav1.CreateOptions{})
+			Expect(err).ShouldNot(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(k8sClientSet.RbacV1().ClusterRoles().Delete(ctx, clusterRole.Name, metav1.DeleteOptions{})).To(Succeed())
+			})
+			clusterRoleBinding := &rbacv1.ClusterRoleBinding{}
+			readRBAC(clusterRoleBinding, "byoh_csr_creator_clusterrolebinding.yaml")
+			_, err = k8sClientSet.RbacV1().ClusterRoleBindings().Create(ctx, clusterRoleBinding, metav1.CreateOptions{})
+			Expect(err).ShouldNot(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(k8sClientSet.RbacV1().ClusterRoleBindings().Delete(ctx, clusterRoleBinding.Name, metav1.DeleteOptions{})).To(Succeed())
+			})
+
+			legacyUser := infrastructurev1beta1.HostUsername(namespace, hostName)
+			migratedUser := infrastructurev1beta1.HostUsernameWithRegistrationID(namespace, hostName, newRegistrationID)
+			host, err := testEnv.AddUser(envtest.User{Name: legacyUser, Groups: []string{infrastructurev1beta1.HostsGroup}}, cfg)
+			Expect(err).ShouldNot(HaveOccurred())
+
+			// A legacy certificate with plenty of lifetime remaining (30 days),
+			// far before the normal 70-90% renewal window.
+			certPEM, keyPEM, err := builder.ClientCertificate(legacyUser, []string{infrastructurev1beta1.HostsGroup}, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
+			Expect(err).ShouldNot(HaveOccurred())
+			store, err := registration.NewCertificateStore(logr.Discard())
+			Expect(err).ShouldNot(HaveOccurred())
+			_, err = store.Update(certPEM, keyPEM)
+			Expect(err).ShouldNot(HaveOccurred())
+
+			managerCtx, cancel := context.WithCancel(ctx)
+			DeferCleanup(cancel)
+			manager, err := registration.NewCertificateManager(managerCtx, host.Config(), store, namespace, hostName, newRegistrationID, certExpiryDuration)
+			Expect(err).ShouldNot(HaveOccurred())
+			manager.Start()
+
+			var migrationCSR *certv1.CertificateSigningRequest
+			Eventually(func() (*certv1.CertificateSigningRequest, error) {
+				csrList, listErr := k8sClientSet.CertificatesV1().CertificateSigningRequests().List(ctx, metav1.ListOptions{})
+				if listErr != nil {
+					return nil, listErr
+				}
+				for i := range csrList.Items {
+					if csrList.Items[i].Spec.Username == legacyUser {
+						migrationCSR = &csrList.Items[i]
+					}
+				}
+				return migrationCSR, nil
+			}, 10*time.Second).ShouldNot(BeNil())
+			DeferCleanup(func() {
+				Expect(k8sClientSet.CertificatesV1().CertificateSigningRequests().Delete(ctx, migrationCSR.Name, metav1.DeleteOptions{})).To(Succeed())
+			})
+
+			pemData, _ := pem.Decode(migrationCSR.Spec.Request)
+			Expect(pemData).NotTo(BeNil())
+			request, err := x509.ParseCertificateRequest(pemData.Bytes)
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(request.Subject.CommonName).To(Equal(migratedUser))
+
+			migrationCSR.Status.Conditions = append(migrationCSR.Status.Conditions, certv1.CertificateSigningRequestCondition{
+				Type:   certv1.CertificateApproved,
+				Reason: "approved",
+				Status: corev1.ConditionTrue,
+			})
+			migrationCSR, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().UpdateApproval(ctx, migrationCSR.Name, migrationCSR, metav1.UpdateOptions{})
+			Expect(err).ShouldNot(HaveOccurred())
+			migrationCSR.Status.Certificate, err = builder.IssueCertificate(migrationCSR.Spec.Request, time.Now(), time.Now().Add(24*time.Hour))
+			Expect(err).ShouldNot(HaveOccurred())
+			_, err = k8sClientSet.CertificatesV1().CertificateSigningRequests().UpdateStatus(ctx, migrationCSR, metav1.UpdateOptions{})
+			Expect(err).ShouldNot(HaveOccurred())
+
+			Eventually(func() (string, error) {
+				current, curErr := store.Current()
+				if curErr != nil {
+					return "", curErr
+				}
+				return current.Leaf.Subject.CommonName, nil
+			}, 10*time.Second).Should(Equal(migratedUser))
 		})
 	})
 	Context("When GetBYOHConfigPath is called", func() {
