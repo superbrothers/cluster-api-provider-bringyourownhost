@@ -24,7 +24,7 @@ Path to a bootstrap token kubeconfig to enable the bootstrap flow. See [host reg
 ```
 --certExpiryDuration int
 ```
-Duration in seconds of the certificate that the agent requests for the host (default `31536000`, 365 days). See [certificate lifetime and renewal](host_registration.md#certificate-lifetime-and-renewal).
+Duration in seconds of the certificate that the agent requests for the host (default `7776000`, 90 days). The BYOH controller manager denies a duration longer than its `--max-host-cert-expiration` (90 days by default). See [certificate lifetime and renewal](host_registration.md#certificate-lifetime-and-renewal).
 ```
 --label labelFlags       
 ```

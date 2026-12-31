@@ -35,8 +35,9 @@ The controller writes the spec of a ByoHost, and the agent writes the status. `B
 | `spec.resetRequested` | Controller | Asks the agent to reset the host, after the Machine is deleted |
 | `spec.bootstrapSecret` | Controller | The Secret with the bootstrap data of the Machine |
 | `spec.installationSecret` | Controller | The Secret with the install and uninstall scripts |
+| `spec.registrationID` | Controller | The ID of the current registration of the host. Administrators change it only to [revoke the certificate of the host](host_registration.md#revoking-the-certificate-of-a-host) |
 | `status.conditions` | Agent | The state of the installation, the bootstrap and the reset |
-| `status.hostInfo`, `status.agentInfo` | Agent | The host and the agent, reported every time the agent starts |
+| `status.hostInfo`, `status.agentInfo` | Agent | The host and the agent, reported every time the agent starts. The agent also updates the registration ID and the expiration time of its certificate in `status.agentInfo` when it renews the certificate |
 | `status.lastReset` | Agent | The UID of the ByoMachine that the host was last reset for, and when |
 
 ## Checking the hosts

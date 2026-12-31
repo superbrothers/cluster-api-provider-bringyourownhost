@@ -71,6 +71,7 @@ The default installer installs the Kubernetes version of the `Machine` from `pkg
 | --- | --- |
 | [Getting Started](docs/getting_started.md) | Initialize a management cluster, register hosts, and launch a BYOH workload cluster |
 | [Host Registration and Permissions](docs/host_registration.md) | Bootstrap tokens, CSR approval, mTLS certificate renewal, RBAC, and isolating hosts |
+| [Upgrading](docs/upgrading.md) | Upgrade order, supported version skew, and migrating hosts to registration IDs |
 | [Host Lifecycle](docs/host_lifecycle.md) | Host states, field ownership, checking conditions, pausing, and recovering stuck resets |
 | [Multitenancy Design Invariants](docs/multitenancy.md) | Namespace tenant boundary and RBAC, API, and controller invariants enforced by tests |
 | [Self-Hosted Management Cluster](docs/self_hosted.md) | Moving a cluster with `clusterctl move`, re-registering agents, and safe node adoption |
