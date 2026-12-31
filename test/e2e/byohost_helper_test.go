@@ -32,7 +32,7 @@ const (
 	workerRole       byoHostRole = "worker"
 
 	// byoHostNetwork is the docker network of the kind cluster, which the
-	// hosts and the load balancer join.
+	// hosts join.
 	byoHostNetwork = "kind"
 )
 
@@ -42,17 +42,18 @@ type byoHost struct {
 	Role byoHostRole
 }
 
-// byoHosts is the BYO hosts of a spec, and the load balancer in front of the
-// API servers of the control plane hosts.
+// byoHosts is the BYO hosts of a spec, and the control plane endpoint that the
+// control plane hosts share.
 type byoHosts struct {
 	dockerClient *client.Client
-	// hostContainers and loadBalancer are the names of the containers. They
-	// are recorded before the containers are created, so that the cleanup
-	// also removes the containers that a failure leaves halfway.
+	// hostContainers is the names of the containers. They are recorded before
+	// the containers are created, so that the cleanup also removes the
+	// containers that a failure leaves halfway.
 	hostContainers []string
-	loadBalancer   string
-	// controlPlaneEndpointIP is the IP of the load balancer, which the cluster
-	// templates take from CONTROL_PLANE_ENDPOINT_IP.
+	// controlPlaneHosts is the hosts that share the control plane endpoint.
+	controlPlaneHosts []string
+	// controlPlaneEndpointIP is the IP of the control plane endpoint, which the
+	// cluster templates take from CONTROL_PLANE_ENDPOINT_IP.
 	controlPlaneEndpointIP string
 	logFiles               []string
 	outputs                []types.HijackedResponse
@@ -63,7 +64,7 @@ type byoHosts struct {
 // BeforeEach. It registers the cleanup of the hosts with DeferCleanup, which
 // runs after the AfterEach nodes delete the cluster, even if they fail: the
 // agents reset the hosts while the cluster is deleted, and the cluster reaches
-// its API servers through the load balancer until then.
+// its API servers through the control plane hosts until then.
 func newByoHosts(ctx context.Context) *byoHosts {
 	dockerClient, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	Expect(err).NotTo(HaveOccurred())
@@ -75,11 +76,11 @@ func newByoHosts(ctx context.Context) *byoHosts {
 }
 
 // Start creates the hosts, runs the agent on each of them in the namespace with
-// the label of its role, and starts the load balancer in front of the control
-// plane hosts. It sets the IP of the load balancer to
-// CONTROL_PLANE_ENDPOINT_IP for the cluster templates.
+// the label of its role, and starts the control plane endpoint on the control
+// plane hosts. It sets the IP of the endpoint to CONTROL_PLANE_ENDPOINT_IP for
+// the cluster templates.
 func (h *byoHosts) Start(ctx context.Context, namespace string, hosts []byoHost) {
-	Expect(h.loadBalancer).To(BeEmpty(), "the hosts are already started")
+	Expect(h.controlPlaneEndpointIP).To(BeEmpty(), "the hosts are already started")
 	var controlPlaneHosts []string
 	for _, host := range hosts {
 		Expect(host.Role).To(BeElementOf(controlPlaneRole, workerRole), "the host %s has an unknown role", host.Name)
@@ -87,7 +88,7 @@ func (h *byoHosts) Start(ctx context.Context, namespace string, hosts []byoHost)
 			controlPlaneHosts = append(controlPlaneHosts, host.Name)
 		}
 	}
-	Expect(controlPlaneHosts).NotTo(BeEmpty(), "no control plane hosts for the load balancer")
+	Expect(controlPlaneHosts).NotTo(BeEmpty(), "no control plane hosts for the control plane endpoint")
 
 	for _, host := range hosts {
 		h.startHost(ctx, namespace, host)
@@ -96,19 +97,15 @@ func (h *byoHosts) Start(ctx context.Context, namespace string, hosts []byoHost)
 		labelByoHost(ctx, namespace, host)
 	}
 
-	// Pass all the control plane hosts: the load balancer sends the requests
-	// only to the hosts whose API servers are healthy.
-	h.loadBalancer = namespace + "-lb"
-	StartControlPlaneLoadBalancer(ctx, h.dockerClient, byoHostNetwork, h.loadBalancer, controlPlaneHosts)
-	h.controlPlaneEndpointIP = os.Getenv(controlPlaneEndpointIPVariable)
+	h.startControlPlaneEndpoint(ctx, controlPlaneHosts)
 }
 
 // Add creates additional worker hosts after Start, runs the agent on each of
 // them in the namespace, and sets the role label on their ByoHosts. Control
-// plane hosts cannot be added after Start because the load balancer is
-// configured once with the initial control plane hosts.
+// plane hosts cannot be added after Start because the control plane endpoint is
+// configured once on the initial control plane hosts.
 func (h *byoHosts) Add(ctx context.Context, namespace string, hosts ...byoHost) {
-	Expect(h.loadBalancer).NotTo(BeEmpty(), "Start must be called before Add")
+	Expect(h.controlPlaneEndpointIP).NotTo(BeEmpty(), "Start must be called before Add")
 	for _, host := range hosts {
 		Expect(host.Role).To(Equal(workerRole), "only worker hosts can be added after Start, got %s for %s", host.Role, host.Name)
 	}
@@ -204,13 +201,12 @@ func (h *byoHosts) LogFiles() []string {
 	return h.logFiles
 }
 
-// ControlPlaneEndpointIP returns the IP of the load balancer.
+// ControlPlaneEndpointIP returns the IP of the control plane endpoint.
 func (h *byoHosts) ControlPlaneEndpointIP() string {
 	return h.controlPlaneEndpointIP
 }
 
-// cleanup removes the containers of the hosts and of the load balancer, and the
-// logs of the agents. It goes on after an error, so that it leaves as little as
+// cleanup removes the containers of the hosts and the logs of the agents. It goes on after an error, so that it leaves as little as
 // possible, and fails the spec with all the errors at the end.
 func (h *byoHosts) cleanup(ctx context.Context) {
 	errs := h.removeContainers(ctx)
@@ -221,8 +217,7 @@ func (h *byoHosts) cleanup(ctx context.Context) {
 	Expect(errors.Join(errs...)).NotTo(HaveOccurred())
 }
 
-// removeContainers removes the containers of the hosts and of the load
-// balancer that exist.
+// removeContainers removes the containers of the hosts that exist.
 func (h *byoHosts) removeContainers(ctx context.Context) []error {
 	var errs []error
 	for _, name := range h.hostContainers {
@@ -234,14 +229,11 @@ func (h *byoHosts) removeContainers(ctx context.Context) []error {
 			errs = append(errs, fmt.Errorf("removing the host %s: %w", name, err))
 		}
 	}
-	if h.loadBalancer == "" {
+	if h.controlPlaneEndpointIP == "" {
 		return errs
 	}
-	if err := h.dockerClient.ContainerRemove(ctx, h.loadBalancer, container.RemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
-		errs = append(errs, fmt.Errorf("removing the load balancer %s: %w", h.loadBalancer, err))
-	}
-	// The IP is not for the later specs, which start their own load balancers
-	// or choose the IP themselves.
+	// The IP is not for the later specs, which start their own endpoints or
+	// choose the IP themselves.
 	if err := os.Unsetenv(controlPlaneEndpointIPVariable); err != nil {
 		errs = append(errs, fmt.Errorf("unsetting %s: %w", controlPlaneEndpointIPVariable, err))
 	}

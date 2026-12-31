@@ -3,7 +3,7 @@
 Test the changes locally with the end-to-end tests below, which create a management cluster with kind and the hosts in Docker containers from the source. To try the released provider by hand, follow [Getting started](getting_started.md).
 
 # End-to-end tests
-The end-to-end tests create a kind management cluster, the hosts in containers on the `kind` network, and a load balancer for the control plane of each workload cluster.
+The end-to-end tests create a kind management cluster, and the hosts in containers on the `kind` network. The control plane hosts share an IP in the last `/24` of the network with [examples/control-plane-endpoint.conf](../examples/control-plane-endpoint.conf), as described in [Control plane endpoint](control_plane_endpoint.md).
 
 The hosts are privileged containers that share the kernel of the machine that runs them:
 - Raise the kernel limits on the machine before running the tests; the tests stop when they are lower.

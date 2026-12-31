@@ -158,6 +158,12 @@ var _ = Describe("Cluster upgrade test without spare hosts [K8s-upgrade]", func(
 			Expect(oldMachines).NotTo(HaveKey(name), "the machine %s has not been replaced", name)
 		}
 		Expect(slices.Collect(maps.Values(newMachines))).To(ConsistOf(hostNames))
+
+		// The hosts have been reset and have joined the cluster again.
+		By("Checking that only one host has the control plane endpoint")
+		Eventually(func() ([]string, error) {
+			return hosts.controlPlaneEndpointHolders(ctx)
+		}, "30s", "1s").Should(HaveLen(1))
 	})
 
 	JustAfterEach(func() {
@@ -168,7 +174,7 @@ var _ = Describe("Cluster upgrade test without spare hosts [K8s-upgrade]", func(
 
 	AfterEach(func() {
 		// Dumps all the resources in the spec namespace, then cleanups the cluster object and the spec namespace itself.
-		// The hosts and the load balancer are removed after this.
+		// The hosts are removed after this.
 		dumpSpecResourcesAndCleanup(ctx, specName, bootstrapClusterProxy, artifactFolder, namespace, cancelWatches, clusterResources.Cluster, e2eConfig.GetIntervals, skipCleanup)
 	})
 })

@@ -250,9 +250,9 @@ func rewriteServerForKindNetwork(ctx context.Context, dockerClient *client.Clien
 // StartWithSystemd creates host containers running byoh-hostagent as a systemd
 // service (using packaging/byoh-hostagent/byoh-hostagent.service), registers
 // them against bootstrapClusterProxy, labels them by role, and starts the
-// control-plane load balancer.
+// control plane endpoint.
 func (h *byoHosts) StartWithSystemd(ctx context.Context, namespace string, hosts []byoHost) {
-	Expect(h.loadBalancer).To(BeEmpty(), "the hosts are already started")
+	Expect(h.controlPlaneEndpointIP).To(BeEmpty(), "the hosts are already started")
 	var controlPlaneHosts []string
 	for _, host := range hosts {
 		Expect(host.Role).To(BeElementOf(controlPlaneRole, workerRole), "the host %s has an unknown role", host.Name)
@@ -260,7 +260,7 @@ func (h *byoHosts) StartWithSystemd(ctx context.Context, namespace string, hosts
 			controlPlaneHosts = append(controlPlaneHosts, host.Name)
 		}
 	}
-	Expect(controlPlaneHosts).NotTo(BeEmpty(), "no control plane hosts for the load balancer")
+	Expect(controlPlaneHosts).NotTo(BeEmpty(), "no control plane hosts for the control plane endpoint")
 
 	for _, host := range hosts {
 		h.startSystemdHost(ctx, bootstrapClusterProxy, namespace, host, true)
@@ -269,15 +269,13 @@ func (h *byoHosts) StartWithSystemd(ctx context.Context, namespace string, hosts
 		labelByoHostOnCluster(ctx, bootstrapClusterProxy, namespace, host)
 	}
 
-	h.loadBalancer = namespace + "-lb"
-	StartControlPlaneLoadBalancer(ctx, h.dockerClient, byoHostNetwork, h.loadBalancer, controlPlaneHosts)
-	h.controlPlaneEndpointIP = os.Getenv(controlPlaneEndpointIPVariable)
+	h.startControlPlaneEndpoint(ctx, controlPlaneHosts)
 }
 
 // AddWithSystemd creates additional worker host containers running
 // byoh-hostagent under systemd and registers them against targetProxy.
 func (h *byoHosts) AddWithSystemd(ctx context.Context, targetProxy framework.ClusterProxy, namespace string, rewriteToKind bool, hosts ...byoHost) {
-	Expect(h.loadBalancer).NotTo(BeEmpty(), "StartWithSystemd must be called before AddWithSystemd")
+	Expect(h.controlPlaneEndpointIP).NotTo(BeEmpty(), "StartWithSystemd must be called before AddWithSystemd")
 	for _, host := range hosts {
 		Expect(host.Role).To(Equal(workerRole), "only worker hosts can be added after Start, got %s for %s", host.Role, host.Name)
 	}

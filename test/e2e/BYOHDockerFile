@@ -9,7 +9,7 @@ RUN apt-get update \
         systemd systemd-sysv iptables iproute2 util-linux mount \
         apparmor-utils kmod libseccomp2 pigz bash ca-certificates \
         rsync nfs-common fuse-overlayfs curl gnupg2 \
-        dbus ufw
+        dbus ufw keepalived
 
 # The containers are privileged and share the swap of the machine that runs
 # them, so `swapoff -a` of the installer would turn off the swap of the

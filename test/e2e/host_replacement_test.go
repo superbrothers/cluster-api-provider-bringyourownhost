@@ -138,7 +138,7 @@ var _ = Describe("When replacing a BYO Host in a running cluster", func() {
 
 	AfterEach(func() {
 		// Dumps all the resources in the spec namespace, then cleanups the cluster object and the spec namespace itself.
-		// The hosts and the load balancer are removed after this.
+		// The hosts are removed after this.
 		dumpSpecResourcesAndCleanup(ctx, specName, bootstrapClusterProxy, artifactFolder, namespace, cancelWatches, clusterResources.Cluster, e2eConfig.GetIntervals, skipCleanup)
 	})
 })
@@ -179,7 +179,9 @@ func waitForHostResetAndMachineDeleted(ctx context.Context, byoHostKey, machineK
 
 		byoHost := &infrastructurev1beta1.ByoHost{}
 		g.Expect(mgmtClient.Get(ctx, byoHostKey, byoHost)).To(Succeed())
-		g.Expect(byoHost.Spec).To(Equal(infrastructurev1beta1.ByoHostSpec{}))
+		// Only the registration ID stays, as the host is still registered.
+		g.Expect(byoHost.Spec.RegistrationID).NotTo(BeEmpty())
+		g.Expect(byoHost.Spec).To(Equal(infrastructurev1beta1.ByoHostSpec{RegistrationID: byoHost.Spec.RegistrationID}))
 		g.Expect(byoHost.Status.LastReset).NotTo(BeNil())
 		g.Expect(byoHost.Status.LastReset.ByoMachineUID).To(Equal(oldByoMachineUID))
 	}, intervals...).Should(Succeed())

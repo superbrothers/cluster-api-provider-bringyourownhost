@@ -82,7 +82,7 @@ var _ = Describe("When BYOH joins existing cluster [Cluster-Class]", func() {
 			WaitForMachineDeployments:    e2eConfig.GetIntervals(specName, "wait-worker-nodes"),
 		}, clusterResources)
 
-		By("Checking that the control plane endpoint of the cluster is the load balancer")
+		By("Checking that the control plane endpoint of the cluster is the one that the hosts share")
 		// The topology flavor takes the endpoint from the variable
 		// controlPlaneIpAddr, which the ClusterClass patches into the
 		// ByoClusterTemplate.
@@ -94,8 +94,8 @@ var _ = Describe("When BYOH joins existing cluster [Cluster-Class]", func() {
 				Expect(json.Unmarshal(variable.Value.Raw, &controlPlaneIPAddr)).To(Succeed())
 			}
 		}
-		Expect(controlPlaneIPAddr).To(Equal(hosts.ControlPlaneEndpointIP()), "the variable controlPlaneIpAddr is not the IP of the load balancer")
-		Expect(cluster.Spec.ControlPlaneEndpoint.Host).To(Equal(hosts.ControlPlaneEndpointIP()), "the control plane endpoint is not the IP of the load balancer")
+		Expect(controlPlaneIPAddr).To(Equal(hosts.ControlPlaneEndpointIP()), "the variable controlPlaneIpAddr is not the IP that the hosts share")
+		Expect(cluster.Spec.ControlPlaneEndpoint.Host).To(Equal(hosts.ControlPlaneEndpointIP()), "the control plane endpoint is not the IP that the hosts share")
 	})
 
 	JustAfterEach(func() {
@@ -106,7 +106,7 @@ var _ = Describe("When BYOH joins existing cluster [Cluster-Class]", func() {
 
 	AfterEach(func() {
 		// Dumps all the resources in the spec namespace, then cleanups the cluster object and the spec namespace itself.
-		// The hosts and the load balancer are removed after this.
+		// The hosts are removed after this.
 		dumpSpecResourcesAndCleanup(ctx, specName, bootstrapClusterProxy, artifactFolder, namespace, cancelWatches, clusterResources.Cluster, e2eConfig.GetIntervals, skipCleanup)
 	})
 })

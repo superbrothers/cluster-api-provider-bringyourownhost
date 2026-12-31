@@ -263,7 +263,7 @@ kubectl label byohost host2 role=worker
 ## Create workload cluster
 Running the following command(on the host where you execute `clusterctl` in previous steps)
 
-**NOTE:** The `CONTROL_PLANE_ENDPOINT_IP` is the address of the load balancer in front of the API servers of the control plane. BYOH does not provide the load balancer, so prepare one for your environment. When the control plane has only one machine, you can use the IP of that host instead. `CONTROL_PLANE_ENDPOINT_PORT` sets the port of the endpoint (default `6443`).
+**NOTE:** The `CONTROL_PLANE_ENDPOINT_IP` is the address that the API servers of the control plane are reached at, such as the IP of a load balancer or an IP that the control plane hosts share. BYOH does not provide it, so prepare one for your environment (see [Control plane endpoint](control_plane_endpoint.md)). When the control plane has only one machine, you can use the IP of that host instead. `CONTROL_PLANE_ENDPOINT_PORT` sets the port of the endpoint (default `6443`).
 
 If you are using docker containers with one control plane machine, use the IP of `host1`, which is labeled with `role=control-plane`:
 
