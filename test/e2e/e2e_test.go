@@ -89,7 +89,7 @@ var _ = Describe("When BYOH joins existing cluster [PR-Blocking]", func() {
 
 	AfterEach(func() {
 		// Dumps all the resources in the spec namespace, then cleanups the cluster object and the spec namespace itself.
-		// The hosts and the load balancer are removed after this.
+		// The hosts are removed after this.
 		dumpSpecResourcesAndCleanup(ctx, specName, bootstrapClusterProxy, artifactFolder, namespace, cancelWatches, clusterResources.Cluster, e2eConfig.GetIntervals, skipCleanup)
 	})
 })

@@ -58,7 +58,7 @@ var _ = Describe("When BYO Host rejoins the capacity pool", func() {
 		byoHostName1 := fmt.Sprintf("byohost-%s", util.RandomString(6))
 		byoHostName2 := fmt.Sprintf("byohost-%s", util.RandomString(6))
 
-		// Both clusters use the same hosts and the same load balancer.
+		// Both clusters use the same hosts and the same control plane endpoint.
 		hosts.Start(ctx, namespace.Name, []byoHost{
 			{Name: byoHostName1, Role: controlPlaneRole},
 			{Name: byoHostName2, Role: workerRole},
@@ -101,8 +101,16 @@ var _ = Describe("When BYO Host rejoins the capacity pool", func() {
 		// capacity pool when the cluster is deleted.
 		freedByoHost := &infrastructurev1beta1.ByoHost{}
 		Expect(bootstrapClusterProxy.GetClient().Get(ctx, byoHostLookupKey, freedByoHost)).To(Succeed())
-		Expect(freedByoHost.Spec).To(Equal(infrastructurev1beta1.ByoHostSpec{}))
+		// Only the registration ID stays, as the host is still registered.
+		Expect(freedByoHost.Spec.RegistrationID).NotTo(BeEmpty())
+		Expect(freedByoHost.Spec).To(Equal(infrastructurev1beta1.ByoHostSpec{RegistrationID: freedByoHost.Spec.RegistrationID}))
 		Expect(freedByoHost.Status.LastReset).NotTo(BeNil())
+
+		// kubeadm reset leaves the addresses of the host.
+		By("Checking that the reset control plane host has given up the control plane endpoint")
+		Eventually(func() ([]string, error) {
+			return hosts.controlPlaneEndpointHolders(ctx)
+		}, "30s", "1s").Should(BeEmpty())
 
 		By("Creating a new cluster")
 		clusterName = fmt.Sprintf("%s-%s", specName, util.RandomString(6))
@@ -138,7 +146,7 @@ var _ = Describe("When BYO Host rejoins the capacity pool", func() {
 
 	AfterEach(func() {
 		// Dumps all the resources in the spec namespace, then cleanups the cluster object and the spec namespace itself.
-		// The hosts and the load balancer are removed after this.
+		// The hosts are removed after this.
 		dumpSpecResourcesAndCleanup(ctx, specName, bootstrapClusterProxy, artifactFolder, namespace, cancelWatches, clusterResources.Cluster, e2eConfig.GetIntervals, skipCleanup)
 	})
 })

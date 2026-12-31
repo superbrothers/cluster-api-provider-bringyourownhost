@@ -70,6 +70,7 @@ The default installer installs the Kubernetes version of the `Machine` from `pkg
 | Guide | Description |
 | --- | --- |
 | [Getting Started](docs/getting_started.md) | Initialize a management cluster, register hosts, and launch a BYOH workload cluster |
+| [Control Plane Endpoint](docs/control_plane_endpoint.md) | Requirements for the endpoint, and an example that shares an IP between the control plane hosts |
 | [Host Registration and Permissions](docs/host_registration.md) | Bootstrap tokens, CSR approval, mTLS certificate renewal, RBAC, and isolating hosts |
 | [Upgrading](docs/upgrading.md) | Upgrade order, supported version skew, and migrating hosts to registration IDs |
 | [Host Lifecycle](docs/host_lifecycle.md) | Host states, field ownership, checking conditions, pausing, and recovering stuck resets |
