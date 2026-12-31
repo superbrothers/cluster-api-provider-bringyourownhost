@@ -81,14 +81,23 @@ func (r *BootstrapKubeconfigReconciler) Reconcile(ctx context.Context, req ctrl.
 		return ctrl.Result{}, nil
 	}
 
+	return r.createBootstrapKubeconfig(ctx, bootstrapKubeconfig)
+}
+
+func (r *BootstrapKubeconfigReconciler) createBootstrapKubeconfig(ctx context.Context, bootstrapKubeconfig *infrastructurev1beta1.BootstrapKubeconfig) (ctrl.Result, error) {
 	tokenStr, err := bootstraputil.GenerateBootstrapToken()
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
+	registrationID, err := bootstraptoken.GenerateRegistrationID()
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// The token is bound to the host of the BootstrapKubeconfig, in its
-	// namespace.
-	bootstrapKubeconfigSecret, err := bootstraptoken.GenerateSecretFromBootstrapToken(tokenStr, ttl, bootstrapKubeconfig.Namespace, bootstrapKubeconfig.Spec.HostName)
+	// namespace, and to the generated registration ID.
+	bootstrapKubeconfigSecret, err := bootstraptoken.GenerateSecretFromBootstrapToken(tokenStr, ttl, bootstrapKubeconfig.Namespace, bootstrapKubeconfig.Spec.HostName, registrationID)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -99,7 +108,7 @@ func (r *BootstrapKubeconfigReconciler) Reconcile(ctx context.Context, req ctrl.
 		return ctrl.Result{}, err
 	}
 
-	bootstrapKubeconfigData, err := bootstraptoken.GenerateBootstrapKubeconfigFromBootstrapToken(tokenStr, bootstrapKubeconfig)
+	bootstrapKubeconfigData, err := bootstraptoken.GenerateBootstrapKubeconfigFromBootstrapToken(tokenStr, bootstrapKubeconfig, registrationID)
 	if err != nil {
 		return ctrl.Result{}, err
 	}

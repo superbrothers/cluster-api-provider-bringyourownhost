@@ -47,7 +47,26 @@ const (
 	// updateStatusVerb is the verb of an update of the status in the
 	// messages.
 	updateStatusVerb = "update the status of"
+	// RegistrationIDMinLength is the minimum length of a host registration ID.
+	RegistrationIDMinLength = 8
+	// RegistrationIDMaxLength is the maximum length of a host registration ID.
+	RegistrationIDMaxLength = 32
 )
+
+// IsValidRegistrationID reports whether id is a valid host registration ID:
+// 8 to 32 lowercase ASCII letters or digits (matching ^[a-z0-9]{8,32}$).
+func IsValidRegistrationID(id string) bool {
+	if len(id) < RegistrationIDMinLength || len(id) > RegistrationIDMaxLength {
+		return false
+	}
+	for i := range len(id) {
+		c := id[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
 
 // HostUsername returns the legacy username of the agent of a host, which is the
 // common name of its certificate: HostUsernamePrefix, followed by the namespace

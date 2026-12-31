@@ -116,6 +116,27 @@ var _ = Describe("Controllers/ByoHostController", func() {
 		Expect(afterSecond.ResourceVersion).To(Equal(rv))
 	})
 
+	It("should adopt the editor RoleBinding with a registration ID subject when spec.registrationID is set", func() {
+		const registrationID = "0123456789abcdef"
+		byoHost.Spec.RegistrationID = registrationID
+		Expect(k8sClientUncached.Update(ctx, byoHost)).To(Succeed())
+		WaitForObjectToBeUpdatedInCache(byoHost, func(object client.Object) bool {
+			return object.(*infrastructurev1beta1.ByoHost).Spec.RegistrationID == registrationID
+		})
+
+		rb := newHostEditorRoleBinding()
+		rb.Subjects[0].Name = infrastructurev1beta1.HostUsernameWithRegistrationID(namespace, hostName, registrationID)
+		Expect(k8sClientUncached.Create(ctx, rb)).To(Succeed())
+		WaitForObjectsToBePopulatedInCache(rb)
+
+		_, err := byoHostReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(byoHost)})
+		Expect(err).NotTo(HaveOccurred())
+
+		updated := &rbacv1.RoleBinding{}
+		Expect(k8sClientUncached.Get(ctx, rbKey, updated)).To(Succeed())
+		Expect(metav1.IsControlledBy(updated, byoHost)).To(BeTrue())
+	})
+
 	It("should succeed without creating a RoleBinding when none exists", func() {
 		_, err := byoHostReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(byoHost)})
 		Expect(err).NotTo(HaveOccurred())

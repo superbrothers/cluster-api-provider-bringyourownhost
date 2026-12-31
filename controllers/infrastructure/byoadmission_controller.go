@@ -10,8 +10,10 @@ import (
 	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
+	"time"
 
 	infrav1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
 	certv1 "k8s.io/api/certificates/v1"
@@ -45,7 +47,17 @@ const (
 	// maxValueLength is the length to truncate the values of a CSR to in the
 	// messages and the logs, as the requester controls them.
 	maxValueLength = 64
+	// DefaultMaxHostCertExpiration is the default maximum allowed expiration
+	// duration for host CSRs (90 days).
+	DefaultMaxHostCertExpiration = 90 * 24 * time.Hour
 )
+
+type hostCSRCheckResult struct {
+	namespace      string
+	hostName       string
+	registrationID string
+	byoHost        *infrav1.ByoHost
+}
 
 var (
 	// oidOrganization and oidCommonName are the types of the attributes of
@@ -69,13 +81,33 @@ type ByoAdmissionReconciler struct {
 	ClientSet clientset.Interface
 	// Client reads and creates ByoHosts and manages per-host RoleBindings.
 	Client client.Client
+	// MaxCSRExpiration is the maximum allowed expiration duration for host
+	// CSRs. Defaults to DefaultMaxHostCertExpiration when zero or negative.
+	MaxCSRExpiration time.Duration
+}
+
+// maxCSRExpirationSeconds returns the configured maximum CSR expiration in
+// seconds, defaulting to DefaultMaxHostCertExpiration when unset.
+func (r *ByoAdmissionReconciler) maxCSRExpirationSeconds() int32 {
+	d := r.MaxCSRExpiration
+	if d <= 0 {
+		d = DefaultMaxHostCertExpiration
+	}
+	secs := int64(d / time.Second)
+	if secs <= 0 {
+		return 1
+	}
+	if secs > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(secs)
 }
 
 //+kubebuilder:rbac:groups=certificates.k8s.io,resources=certificatesigningrequests,verbs=create;get;list;watch
 //+kubebuilder:rbac:groups=certificates.k8s.io,resources=certificatesigningrequests/approval,verbs=update
 //+kubebuilder:rbac:groups=certificates.k8s.io,resources=signers,resourceNames=kubernetes.io/kube-apiserver-client,verbs=approve
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;update;delete
-//+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=byohosts,verbs=get;list;watch;create
+//+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=byohosts,verbs=get;list;watch;create;update;patch
 //+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch
 
 // Reconcile approves the CSRs of the agents, and denies the other CSRs that
@@ -120,7 +152,7 @@ func (r *ByoAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		Status: corev1.ConditionTrue,
 		Reason: hostCSRApprovedReason,
 	}
-	namespace, hostName, invalid, err := r.checkHostCSR(ctx, csr)
+	res, invalid, err := r.checkHostCSR(ctx, csr)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -131,24 +163,8 @@ func (r *ByoAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			Reason:  hostCSRInvalidReason,
 			Message: invalid.Error(),
 		}
-	} else {
-		// Ensure the host's namespace-scoped RoleBinding before approving the
-		// CSR so that the agent has permissions as soon as its certificate is
-		// issued.
-		err = r.reconcileHostEditorRoleBinding(ctx, namespace, hostName)
-		if err != nil {
-			return reconcile.Result{}, err
-		}
-		if isBootstrapTokenOfBYOH(csr.Spec.Username, csr.Spec.Groups) {
-			// Create the ByoHost during initial registration (or re-registration
-			// after clusterctl move) so that hosts do not need permission to
-			// create ByoHosts. Creating it after the RoleBinding lets
-			// ByoHostReconciler adopt the RoleBinding right away.
-			err = r.ensureByoHost(ctx, namespace, hostName)
-			if err != nil {
-				return reconcile.Result{}, err
-			}
-		}
+	} else if prepErr := r.prepareHostForApproval(ctx, csr, res); prepErr != nil {
+		return reconcile.Result{}, prepErr
 	}
 	csr.Status.Conditions = append(csr.Status.Conditions, condition)
 
@@ -163,56 +179,130 @@ func (r *ByoAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	return ctrl.Result{}, nil
 }
 
-// checkHostCSR returns the namespace and host name of the CSR along with why
-// the CSR is not one that an agent creates to register its host or renew its
-// certificate, or an error to try again. When the CSR is requested with a
-// bootstrap token of BYOH, it checks that the token is bound to the host and
-// marks it used for the CSR. When the CSR is a renewal requested by a host, it
-// checks that the ByoHost of the host still exists.
-func (r *ByoAdmissionReconciler) checkHostCSR(ctx context.Context, csr *certv1.CertificateSigningRequest) (namespace, hostName string, invalid, err error) {
-	namespace, hostName, invalid = validateHostCSR(csr)
-	if invalid != nil {
-		return "", "", invalid, nil
+// prepareHostForApproval reconciles the host's RoleBinding and ByoHost before
+// approving a validated CSR.
+func (r *ByoAdmissionReconciler) prepareHostForApproval(ctx context.Context, csr *certv1.CertificateSigningRequest, res hostCSRCheckResult) error {
+	// Ensure the host's namespace-scoped RoleBinding before approving the CSR
+	// so that the agent has permissions as soon as its certificate is issued.
+	if err := r.reconcileHostEditorRoleBinding(ctx, res.namespace, res.hostName, res.registrationID); err != nil {
+		return err
 	}
-	if !isBootstrapTokenOfBYOH(csr.Spec.Username, csr.Spec.Groups) {
-		invalid, err = r.checkByoHostExists(ctx, namespace, hostName)
-		return namespace, hostName, invalid, err
+	if isBootstrapTokenOfBYOH(csr.Spec.Username, csr.Spec.Groups) {
+		// Create or update the ByoHost during initial registration (or
+		// re-registration) so that hosts do not need permission to create
+		// ByoHosts. Doing this after the RoleBinding lets ByoHostReconciler
+		// adopt the RoleBinding right away.
+		return r.ensureByoHost(ctx, res.namespace, res.hostName, res.registrationID)
 	}
-	invalid, err = r.useBootstrapToken(ctx, csr, namespace, hostName)
-	return namespace, hostName, invalid, err
+	if res.byoHost != nil && res.byoHost.Spec.RegistrationID == "" && res.registrationID != "" {
+		// Automatically migrate an unmigrated ByoHost when its agent presents a
+		// renewal CSR with a valid registration ID.
+		return r.migrateByoHostRegistrationID(ctx, res.byoHost, res.registrationID)
+	}
+	return nil
 }
 
-// checkByoHostExists checks that the ByoHost of the host exists and is not
-// being deleted, so that a retired or isolated host whose ByoHost has been
-// deleted cannot renew its certificate.
-func (r *ByoAdmissionReconciler) checkByoHostExists(ctx context.Context, namespace, hostName string) (invalid, err error) {
-	byoHost := &infrav1.ByoHost{}
+// checkHostCSR returns the parsed identity of the CSR along with why the CSR
+// is not one that an agent creates to register its host or renew its
+// certificate, or an error to try again. When the CSR is requested with a
+// bootstrap token of BYOH, it checks that the token is bound to the host and
+// registration ID and marks it used for the CSR. When the CSR is a renewal
+// requested by a host, it checks that the ByoHost exists and that the
+// requester and common name match the host's registration state.
+func (r *ByoAdmissionReconciler) checkHostCSR(ctx context.Context, csr *certv1.CertificateSigningRequest) (res hostCSRCheckResult, invalid, err error) {
+	namespace, hostName, registrationID, invalid := validateHostCSR(csr, r.maxCSRExpirationSeconds())
+	if invalid != nil {
+		return hostCSRCheckResult{}, invalid, nil
+	}
+	res = hostCSRCheckResult{
+		namespace:      namespace,
+		hostName:       hostName,
+		registrationID: registrationID,
+	}
+	if !isBootstrapTokenOfBYOH(csr.Spec.Username, csr.Spec.Groups) {
+		res.byoHost, invalid, err = r.checkRenewalByoHost(ctx, csr, namespace, hostName, registrationID)
+		return res, invalid, err
+	}
+	invalid, err = r.useBootstrapToken(ctx, csr, namespace, hostName, registrationID)
+	return res, invalid, err
+}
+
+// checkRenewalByoHost checks that the ByoHost of the host exists, is not being
+// deleted, and matches the requester and common name of the renewal CSR.
+func (r *ByoAdmissionReconciler) checkRenewalByoHost(ctx context.Context, csr *certv1.CertificateSigningRequest, namespace, hostName, csrRegID string) (byoHost *infrav1.ByoHost, invalid, err error) {
+	byoHost = &infrav1.ByoHost{}
 	key := types.NamespacedName{Namespace: namespace, Name: hostName}
 	if err := r.Client.Get(ctx, key, byoHost); err != nil {
 		if apierrors.IsNotFound(err) {
-			return fmt.Errorf("ByoHost %s not found", key), nil
+			return nil, fmt.Errorf("ByoHost %s not found", key), nil
 		}
-		return nil, fmt.Errorf("failed to get ByoHost %s: %w", key, err)
+		return nil, nil, fmt.Errorf("failed to get ByoHost %s: %w", key, err)
 	}
 	if !byoHost.DeletionTimestamp.IsZero() {
-		return fmt.Errorf("ByoHost %s is being deleted", key), nil
+		return nil, fmt.Errorf("ByoHost %s is being deleted", key), nil
 	}
-	return nil, nil
+	if byoHost.Spec.RegistrationID != "" {
+		expected := infrav1.HostUsernameWithRegistrationID(namespace, hostName, byoHost.Spec.RegistrationID)
+		if csr.Spec.Username != expected || csrRegID != byoHost.Spec.RegistrationID {
+			return nil, fmt.Errorf("the requester %q and common name must match the current registration ID of ByoHost %s", truncate(csr.Spec.Username), key), nil
+		}
+		return byoHost, nil, nil
+	}
+	legacyUser := infrav1.HostUsername(namespace, hostName)
+	if csr.Spec.Username != legacyUser {
+		return nil, fmt.Errorf("the requester %q must match the legacy identity %q of unmigrated ByoHost %s", truncate(csr.Spec.Username), legacyUser, key), nil
+	}
+	return byoHost, nil, nil
 }
 
-// ensureByoHost creates an empty ByoHost for the host if it does not already
-// exist. AlreadyExists is ignored so that re-registering a host (for example
-// after clusterctl move or certificate expiration) preserves the existing
-// ByoHost.
-func (r *ByoAdmissionReconciler) ensureByoHost(ctx context.Context, namespace, hostName string) error {
-	byoHost := &infrav1.ByoHost{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      hostName,
-			Namespace: namespace,
-		},
+// ensureByoHost creates a ByoHost with the given registrationID if it does not
+// already exist. When the ByoHost already exists (re-registration), it
+// preserves existing metadata, spec fields, and status, and updates only
+// spec.registrationID.
+func (r *ByoAdmissionReconciler) ensureByoHost(ctx context.Context, namespace, hostName, registrationID string) error {
+	key := types.NamespacedName{Namespace: namespace, Name: hostName}
+	existing := &infrav1.ByoHost{}
+	err := r.Client.Get(ctx, key, existing)
+	if apierrors.IsNotFound(err) {
+		byoHost := &infrav1.ByoHost{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      hostName,
+				Namespace: namespace,
+			},
+			Spec: infrav1.ByoHostSpec{
+				RegistrationID: registrationID,
+			},
+		}
+		if createErr := r.Client.Create(ctx, byoHost); createErr != nil {
+			return fmt.Errorf("failed to create ByoHost %s: %w", key, createErr)
+		}
+		return nil
 	}
-	if err := r.Client.Create(ctx, byoHost); err != nil && !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("failed to create ByoHost %s/%s: %w", namespace, hostName, err)
+	if err != nil {
+		return fmt.Errorf("failed to get ByoHost %s: %w", key, err)
+	}
+	if !existing.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("ByoHost %s is being deleted", key)
+	}
+	if existing.Spec.RegistrationID == registrationID {
+		return nil
+	}
+	original := existing.DeepCopy()
+	existing.Spec.RegistrationID = registrationID
+	if err := r.Client.Patch(ctx, existing, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("failed to update registrationID of ByoHost %s: %w", key, err)
+	}
+	return nil
+}
+
+// migrateByoHostRegistrationID sets spec.registrationID on an unmigrated
+// ByoHost using optimistic locking so concurrent updates retry cleanly.
+func (r *ByoAdmissionReconciler) migrateByoHostRegistrationID(ctx context.Context, byoHost *infrav1.ByoHost, registrationID string) error {
+	original := byoHost.DeepCopy()
+	updated := byoHost.DeepCopy()
+	updated.Spec.RegistrationID = registrationID
+	if err := r.Client.Patch(ctx, updated, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("failed to migrate registrationID of ByoHost %s/%s: %w", byoHost.Namespace, byoHost.Name, err)
 	}
 	return nil
 }
@@ -222,11 +312,11 @@ func (r *ByoAdmissionReconciler) ensureByoHost(ctx context.Context, namespace, h
 // an existing RoleBinding intact when it already matches, updates its subjects
 // when needed, and refuses to overwrite a RoleBinding owned by another
 // controller or referencing a different role.
-func (r *ByoAdmissionReconciler) reconcileHostEditorRoleBinding(ctx context.Context, namespace, hostName string) error {
+func (r *ByoAdmissionReconciler) reconcileHostEditorRoleBinding(ctx context.Context, namespace, hostName, registrationID string) error {
 	name := byoHostEditorRoleBindingName(hostName)
 	key := types.NamespacedName{Namespace: namespace, Name: name}
 	desiredRoleRef := byoHostEditorRoleRef()
-	desiredSubjects := byoHostEditorSubjects(namespace, hostName)
+	desiredSubjects := byoHostEditorSubjects(namespace, hostName, registrationID)
 
 	existing := &rbacv1.RoleBinding{}
 	err := r.Client.Get(ctx, key, existing)
@@ -269,23 +359,26 @@ func (r *ByoAdmissionReconciler) reconcileHostEditorRoleBinding(ctx context.Cont
 	return nil
 }
 
-// validateHostCSR returns the namespace and the host name in the common name
-// of the CSR, or an error that tells why the CSR is not one that an agent
-// creates to register its host or renew its certificate. The signer of the
-// agents issues a certificate of any subject that the approver approves, so
-// the subject and the requester have to be checked here.
-func validateHostCSR(csr *certv1.CertificateSigningRequest) (namespace, hostName string, err error) {
+// validateHostCSR returns the namespace, host name, and registration ID in the
+// common name of the CSR, or an error that tells why the CSR is not one that
+// an agent creates to register its host or renew its certificate. The signer
+// of the agents issues a certificate of any subject that the approver approves,
+// so the subject, expirationSeconds, and requester have to be checked here.
+func validateHostCSR(csr *certv1.CertificateSigningRequest, maxExpirationSeconds int32) (namespace, hostName, registrationID string, err error) {
 	if csr.Spec.SignerName != certv1.KubeAPIServerClientSignerName {
-		return "", "", fmt.Errorf("the signer must be %s, not %q", certv1.KubeAPIServerClientSignerName, truncate(csr.Spec.SignerName))
+		return "", "", "", fmt.Errorf("the signer must be %s, not %q", certv1.KubeAPIServerClientSignerName, truncate(csr.Spec.SignerName))
 	}
 	if !slices.ContainsFunc(hostCSRUsages, func(usages []certv1.KeyUsage) bool {
 		return sameUsages(usages, csr.Spec.Usages)
 	}) {
-		return "", "", fmt.Errorf("the usages must be one of %v, not %s", hostCSRUsages, truncate(fmt.Sprint(csr.Spec.Usages)))
+		return "", "", "", fmt.Errorf("the usages must be one of %v, not %s", hostCSRUsages, truncate(fmt.Sprint(csr.Spec.Usages)))
 	}
-	namespace, hostName, err = validateHostCSRRequest(csr.Spec.Request)
+	if csr.Spec.ExpirationSeconds == nil || *csr.Spec.ExpirationSeconds <= 0 || *csr.Spec.ExpirationSeconds > maxExpirationSeconds {
+		return "", "", "", fmt.Errorf("expirationSeconds must be set and between 1 and %d seconds", maxExpirationSeconds)
+	}
+	namespace, hostName, registrationID, err = validateHostCSRRequest(csr.Spec.Request)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 
 	// An agent registers its host with a bootstrap token of BYOH, and then
@@ -294,12 +387,19 @@ func validateHostCSR(csr *certv1.CertificateSigningRequest) (namespace, hostName
 	// cannot get a certificate of another host. The name of the CSR is not
 	// checked, as the requester chooses it.
 	if isBootstrapTokenOfBYOH(csr.Spec.Username, csr.Spec.Groups) {
-		return namespace, hostName, nil
+		if registrationID == "" {
+			return "", "", "", fmt.Errorf("the common name of a bootstrap CSR must include a registration ID")
+		}
+		return namespace, hostName, registrationID, nil
 	}
-	if host := infrav1.HostUsername(namespace, hostName); csr.Spec.Username == host && slices.Contains(csr.Spec.Groups, infrav1.HostsGroup) {
-		return namespace, hostName, nil
+	if slices.Contains(csr.Spec.Groups, infrav1.HostsGroup) {
+		legacyHost := infrav1.HostUsername(namespace, hostName)
+		expectedHost := infrav1.HostUsernameWithRegistrationID(namespace, hostName, registrationID)
+		if csr.Spec.Username == expectedHost || csr.Spec.Username == legacyHost {
+			return namespace, hostName, registrationID, nil
+		}
 	}
-	return "", "", fmt.Errorf("the requester %q must be a bootstrap token in the group %q, or the host of the common name in the group %q",
+	return "", "", "", fmt.Errorf("the requester %q must be a bootstrap token in the group %q, or the host of the common name in the group %q",
 		truncate(csr.Spec.Username), infrav1.BootstrapTokenExtraGroups, infrav1.HostsGroup)
 }
 
@@ -333,7 +433,7 @@ func requestedByAgent(obj client.Object) bool {
 // The UID tells the CSR from another CSR of the same name created after it is
 // deleted. The update fails with a conflict when the Secret has changed since
 // it was read, so two CSRs of a token cannot both mark it.
-func (r *ByoAdmissionReconciler) useBootstrapToken(ctx context.Context, csr *certv1.CertificateSigningRequest, namespace, hostName string) (invalid, err error) {
+func (r *ByoAdmissionReconciler) useBootstrapToken(ctx context.Context, csr *certv1.CertificateSigningRequest, namespace, hostName, registrationID string) (invalid, err error) {
 	// The API server always sets the UID; check it so that a CSR without one
 	// does not match a token without the mark.
 	if csr.UID == "" {
@@ -352,6 +452,14 @@ func (r *ByoAdmissionReconciler) useBootstrapToken(ctx context.Context, csr *cer
 	if boundNamespace != namespace || boundHostName != hostName {
 		return fmt.Errorf("the bootstrap token %s is for the host %s/%s, not %s/%s",
 			tokenID, truncate(boundNamespace), truncate(boundHostName), namespace, hostName), nil
+	}
+	boundRegistrationID := secret.Annotations[infrav1.BootstrapTokenRegistrationIDAnnotation]
+	if !infrav1.IsValidRegistrationID(boundRegistrationID) {
+		return fmt.Errorf("the bootstrap token %s has no valid registration ID", tokenID), nil
+	}
+	if boundRegistrationID != registrationID {
+		return fmt.Errorf("the bootstrap token %s is for registration ID %s, not %s",
+			tokenID, truncate(boundRegistrationID), registrationID), nil
 	}
 	switch usedFor := secret.Annotations[infrav1.BootstrapTokenCSRUIDAnnotation]; usedFor {
 	case string(csr.UID):
@@ -434,52 +542,71 @@ func (r *ByoAdmissionReconciler) deleteUsedBootstrapToken(ctx context.Context, c
 	return err
 }
 
-// validateHostCSRRequest returns the namespace and the host name in the
-// common name of the certificate request of the CSR, or an error that tells
-// why the request is not one of a host.
+// validateHostCSRRequest returns the namespace, host name, and optional
+// registration ID in the common name of the certificate request of the CSR, or
+// an error that tells why the request is not one of a host.
 //
-// useBootstrapToken checks the namespace and the host name against the
-// bootstrap token that requests the certificate.
-func validateHostCSRRequest(pemRequest []byte) (namespace, hostName string, err error) {
+// useBootstrapToken checks the namespace, host name, and registration ID
+// against the bootstrap token that requests the certificate.
+func validateHostCSRRequest(pemRequest []byte) (namespace, hostName, registrationID string, err error) {
 	block, _ := pem.Decode(pemRequest)
 	if block == nil || block.Type != "CERTIFICATE REQUEST" {
-		return "", "", fmt.Errorf("the request must be a PEM-encoded CERTIFICATE REQUEST")
+		return "", "", "", fmt.Errorf("the request must be a PEM-encoded CERTIFICATE REQUEST")
 	}
 	request, err := x509.ParseCertificateRequest(block.Bytes)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to parse the request: %w", err)
+		return "", "", "", fmt.Errorf("failed to parse the request: %w", err)
 	}
-	if err := request.CheckSignature(); err != nil {
-		return "", "", fmt.Errorf("the signature of the request is invalid: %w", err)
+	if sigErr := request.CheckSignature(); sigErr != nil {
+		return "", "", "", fmt.Errorf("the signature of the request is invalid: %w", sigErr)
 	}
 
 	subject := request.Subject
 	if !slices.Equal(subject.Organization, []string{infrav1.HostsGroup}) {
-		return "", "", fmt.Errorf("the organization must be only %q, not %s", infrav1.HostsGroup, truncate(fmt.Sprintf("%q", subject.Organization)))
+		return "", "", "", fmt.Errorf("the organization must be only %q, not %s", infrav1.HostsGroup, truncate(fmt.Sprintf("%q", subject.Organization)))
 	}
-	identity, ok := strings.CutPrefix(subject.CommonName, infrav1.HostUsernamePrefix)
-	if ok {
-		namespace, hostName, ok = strings.Cut(identity, ":")
-	}
-	if !ok {
-		return "", "", fmt.Errorf("the common name must be %s<namespace>:<host name>, not %q", infrav1.HostUsernamePrefix, truncate(subject.CommonName))
-	}
-	if errs := validation.IsDNS1123Label(namespace); len(errs) > 0 {
-		return "", "", fmt.Errorf("the namespace %q in the common name is invalid: %s", truncate(namespace), strings.Join(errs, ", "))
-	}
-	if errs := validation.IsDNS1123Subdomain(hostName); len(errs) > 0 {
-		return "", "", fmt.Errorf("the host name %q in the common name is invalid: %s", truncate(hostName), strings.Join(errs, ", "))
+	namespace, hostName, registrationID, err = parseHostCommonName(subject.CommonName)
+	if err != nil {
+		return "", "", "", err
 	}
 	// The subject must have no other attributes, such as an organizational
 	// unit or a user ID, nor a second common name, as the API server or other
 	// authenticators of the certificate may read them.
 	if !hasOnlyOrganizationAndCommonName(subject.Names) {
-		return "", "", fmt.Errorf("the subject must have only one organization and one common name, not %d attributes", len(subject.Names))
+		return "", "", "", fmt.Errorf("the subject must have only one organization and one common name, not %d attributes", len(subject.Names))
 	}
 	if len(request.DNSNames) > 0 || len(request.IPAddresses) > 0 || len(request.EmailAddresses) > 0 || len(request.URIs) > 0 {
-		return "", "", fmt.Errorf("the request must not have subject alternative names")
+		return "", "", "", fmt.Errorf("the request must not have subject alternative names")
 	}
-	return namespace, hostName, nil
+	return namespace, hostName, registrationID, nil
+}
+
+// parseHostCommonName parses and validates a host CSR common name of the form
+// byoh:host:<namespace>:<host name>[:<registration ID>].
+func parseHostCommonName(commonName string) (namespace, hostName, registrationID string, err error) {
+	identity, ok := strings.CutPrefix(commonName, infrav1.HostUsernamePrefix)
+	if !ok {
+		return "", "", "", fmt.Errorf("the common name must be %s<namespace>:<host name>[:<registration ID>], not %q", infrav1.HostUsernamePrefix, truncate(commonName))
+	}
+	parts := strings.Split(identity, ":")
+	switch len(parts) {
+	case 2: //nolint:mnd
+		namespace, hostName = parts[0], parts[1]
+	case 3: //nolint:mnd
+		namespace, hostName, registrationID = parts[0], parts[1], parts[2]
+	default:
+		return "", "", "", fmt.Errorf("the common name must be %s<namespace>:<host name>[:<registration ID>], not %q", infrav1.HostUsernamePrefix, truncate(commonName))
+	}
+	if errs := validation.IsDNS1123Label(namespace); len(errs) > 0 {
+		return "", "", "", fmt.Errorf("the namespace %q in the common name is invalid: %s", truncate(namespace), strings.Join(errs, ", "))
+	}
+	if errs := validation.IsDNS1123Subdomain(hostName); len(errs) > 0 {
+		return "", "", "", fmt.Errorf("the host name %q in the common name is invalid: %s", truncate(hostName), strings.Join(errs, ", "))
+	}
+	if len(parts) == 3 && !infrav1.IsValidRegistrationID(registrationID) { //nolint:mnd
+		return "", "", "", fmt.Errorf("the registration ID %q in the common name is invalid", truncate(registrationID))
+	}
+	return namespace, hostName, registrationID, nil
 }
 
 // hasOnlyOrganizationAndCommonName returns whether the attributes of a subject
@@ -547,7 +674,7 @@ func (r *ByoAdmissionReconciler) csrsForByoHost(ctx context.Context, o client.Ob
 		if !checkCSRCondition(csr.Status.Conditions, certv1.CertificateApproved) {
 			continue
 		}
-		namespace, hostName, err := validateHostCSRRequest(csr.Spec.Request)
+		namespace, hostName, _, err := validateHostCSRRequest(csr.Spec.Request)
 		if err != nil || namespace != o.GetNamespace() || hostName != o.GetName() {
 			continue
 		}

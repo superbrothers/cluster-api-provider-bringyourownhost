@@ -46,6 +46,7 @@ var (
 	enableLeaderElection  bool
 	probeAddr             string
 	requeuePeriod         time.Duration
+	maxHostCertExpiration time.Duration
 	byoMachineConcurrency int
 	managerOptions        = flags.ManagerOptions{}
 )
@@ -76,6 +77,8 @@ func setFlags() {
 	fs.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	fs.DurationVar(&requeuePeriod, "requeue-period", byohcontrollers.DefaultRequeuePeriod,
 		"The interval to check again while a controller waits, such as while a ByoMachine waits for a free ByoHost.")
+	fs.DurationVar(&maxHostCertExpiration, "max-host-cert-expiration", byohcontrollers.DefaultMaxHostCertExpiration,
+		"Maximum allowed expiration duration for host certificate signing requests.")
 	fs.IntVar(&byoMachineConcurrency, "byomachine-concurrency", 1,
 		"Number of ByoMachines to process simultaneously")
 	flags.AddManagerOptions(fs, &managerOptions)
@@ -115,6 +118,10 @@ func main() {
 
 	if requeuePeriod <= 0 {
 		setupLog.Error(fmt.Errorf("--requeue-period must be positive, got %s", requeuePeriod), "invalid flag")
+		os.Exit(1)
+	}
+	if maxHostCertExpiration <= 0 {
+		setupLog.Error(fmt.Errorf("--max-host-cert-expiration must be positive, got %s", maxHostCertExpiration), "invalid flag")
 		os.Exit(1)
 	}
 	if byoMachineConcurrency < 1 {
@@ -204,8 +211,9 @@ func main() {
 	// Set 'MANUAL_CSR_APPROVAL=enable' to disable ByoAdmission controller. Now CSRs should be approved manually.
 	if os.Getenv("MANUAL_CSR_APPROVAL") != "enable" {
 		if err = (&byohcontrollers.ByoAdmissionReconciler{
-			ClientSet: clientset.NewForConfigOrDie(ctrl.GetConfigOrDie()),
-			Client:    mgr.GetClient(),
+			ClientSet:        clientset.NewForConfigOrDie(ctrl.GetConfigOrDie()),
+			Client:           mgr.GetClient(),
+			MaxCSRExpiration: maxHostCertExpiration,
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "ByoAdmission")
 			os.Exit(1)

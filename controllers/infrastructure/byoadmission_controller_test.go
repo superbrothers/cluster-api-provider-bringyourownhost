@@ -18,6 +18,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	infrastructurev1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
+	controllers "github.com/superbrothers/cluster-api-provider-bringyourownhost/controllers/infrastructure"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/test/builder"
 	certv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -54,9 +55,17 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		// csrUID is the UID of the CSRs, which the fake clientset does not
 		// set.
 		csrUID = "csr-uid"
+		// registrationID is the registration ID bound to the bootstrap token.
+		registrationID = "0123456789abcdef"
+		// newRegistrationID is a second valid registration ID for rotation and
+		// auto-migration tests.
+		newRegistrationID = "fedcba9876543210"
+		// maxCSRExpirationSeconds is the 90-day cap enforced on host CSRs.
+		maxCSRExpirationSeconds int32 = 90 * 24 * 60 * 60
 	)
 	var (
-		hostUser        = "byoh:host:" + hostNamespace + ":" + hostName
+		legacyHostUser  = infrastructurev1beta1.HostUsername(hostNamespace, hostName)
+		hostUser        = infrastructurev1beta1.HostUsernameWithRegistrationID(hostNamespace, hostName, registrationID)
 		bootstrapGroups = []string{"system:bootstrappers", infrastructurev1beta1.BootstrapTokenExtraGroups, "system:authenticated"}
 		hostGroups      = []string{infrastructurev1beta1.HostsGroup, "system:authenticated"}
 	)
@@ -138,8 +147,9 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 				Name:      tokenSecretName,
 				Namespace: "kube-system",
 				Annotations: map[string]string{
-					infrastructurev1beta1.BootstrapTokenHostNamespaceAnnotation: hostNamespace,
-					infrastructurev1beta1.BootstrapTokenHostNameAnnotation:      hostName,
+					infrastructurev1beta1.BootstrapTokenHostNamespaceAnnotation:  hostNamespace,
+					infrastructurev1beta1.BootstrapTokenHostNameAnnotation:       hostName,
+					infrastructurev1beta1.BootstrapTokenRegistrationIDAnnotation: registrationID,
 				},
 			},
 			Type: "bootstrap.kubernetes.io/token",
@@ -163,7 +173,7 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		Expect(err).To(BeNil())
 	})
 
-	It("should approve the CSR of a host that registers with a bootstrap token and create its ByoHost", func() {
+	It("should approve the CSR of a host that registers with a bootstrap token and create its ByoHost with registrationID", func() {
 		csr := reconcileCSR(hostCSR())
 		Expect(csr.Status.Conditions).To(ConsistOf(approved))
 
@@ -171,10 +181,12 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		Expect(err).NotTo(HaveOccurred())
 		byoHost := &infrastructurev1beta1.ByoHost{}
 		Expect(k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: hostName}, byoHost)).To(Succeed())
-		Expect(byoHost.Spec).To(Equal(infrastructurev1beta1.ByoHostSpec{}))
+		Expect(byoHost.Spec).To(Equal(infrastructurev1beta1.ByoHostSpec{
+			RegistrationID: registrationID,
+		}))
 	})
 
-	It("should approve the bootstrap CSR when the ByoHost already exists and preserve it", func() {
+	It("should approve the bootstrap CSR when the ByoHost already exists, update only registrationID, and update its RoleBinding", func() {
 		k8sClientUncached, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
 		Expect(err).NotTo(HaveOccurred())
 		existing := &infrastructurev1beta1.ByoHost{
@@ -183,9 +195,46 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 				Namespace: hostNamespace,
 				Labels:    map[string]string{"role": "worker"},
 			},
+			Spec: infrastructurev1beta1.ByoHostSpec{
+				ByoMachineRef:      &infrastructurev1beta1.ByoMachineReference{Name: "machine-1", UID: types.UID("machine-uid-1")},
+				BootstrapSecret:    &infrastructurev1beta1.SecretReference{Name: "bootstrap-secret-1"},
+				InstallationSecret: &infrastructurev1beta1.SecretReference{Name: "install-secret-1"},
+				ResetRequested:     false,
+				RegistrationID:     newRegistrationID,
+			},
 		}
 		Expect(k8sClientUncached.Create(ctx, existing)).To(Succeed())
-		WaitForObjectsToBePopulatedInCache(existing)
+		existing.Status.HostInfo.Architecture = "amd64"
+		Expect(k8sClientUncached.Status().Update(ctx, existing)).To(Succeed())
+		WaitForObjectToBeUpdatedInCache(existing, func(object client.Object) bool {
+			return object.(*infrastructurev1beta1.ByoHost).Status.HostInfo.Architecture == "amd64"
+		})
+		DeferCleanup(func() {
+			current := &infrastructurev1beta1.ByoHost{}
+			if getErr := k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: hostName}, current); getErr == nil {
+				current.Spec.ByoMachineRef = nil
+				Expect(k8sClientUncached.Update(ctx, current)).To(Succeed())
+			}
+		})
+
+		oldRB := &rbacv1.RoleBinding{
+			ObjectMeta: v1.ObjectMeta{
+				Name:      "byohost-editor-" + hostName,
+				Namespace: hostNamespace,
+			},
+			RoleRef: rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "ClusterRole",
+				Name:     "byoh-byohost-editor-role",
+			},
+			Subjects: []rbacv1.Subject{{
+				APIGroup: rbacv1.GroupName,
+				Kind:     rbacv1.UserKind,
+				Name:     infrastructurev1beta1.HostUsernameWithRegistrationID(hostNamespace, hostName, newRegistrationID),
+			}},
+		}
+		Expect(k8sClientUncached.Create(ctx, oldRB)).To(Succeed())
+		WaitForObjectsToBePopulatedInCache(oldRB)
 
 		csr := reconcileCSR(hostCSR())
 		Expect(csr.Status.Conditions).To(ConsistOf(approved))
@@ -194,6 +243,20 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		Expect(k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: hostName}, updated)).To(Succeed())
 		Expect(updated.UID).To(Equal(existing.UID))
 		Expect(updated.Labels).To(Equal(map[string]string{"role": "worker"}))
+		Expect(updated.Spec.RegistrationID).To(Equal(registrationID))
+		Expect(updated.Spec.ByoMachineRef).To(Equal(existing.Spec.ByoMachineRef))
+		Expect(updated.Spec.BootstrapSecret).To(Equal(existing.Spec.BootstrapSecret))
+		Expect(updated.Spec.InstallationSecret).To(Equal(existing.Spec.InstallationSecret))
+		Expect(updated.Spec.ResetRequested).To(BeFalse())
+		Expect(updated.Status.HostInfo.Architecture).To(Equal("amd64"))
+
+		updatedRB := &rbacv1.RoleBinding{}
+		Expect(k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: "byohost-editor-" + hostName}, updatedRB)).To(Succeed())
+		Expect(updatedRB.Subjects).To(ConsistOf(rbacv1.Subject{
+			APIGroup: rbacv1.GroupName,
+			Kind:     rbacv1.UserKind,
+			Name:     hostUser,
+		}))
 	})
 
 	It("should approve the CSR with the key usages that the kubelet requests", func() {
@@ -207,7 +270,136 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		Expect(csr.Status.Conditions).To(ConsistOf(approved))
 	})
 
-	It("should approve the CSR of a host that renews its certificate when its ByoHost exists", func() {
+	It("should approve the renewal CSR of a migrated host when requester and CN match spec.registrationID", func() {
+		k8sClientUncached, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		byoHost := &infrastructurev1beta1.ByoHost{
+			ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: hostNamespace},
+			Spec:       infrastructurev1beta1.ByoHostSpec{RegistrationID: registrationID},
+		}
+		Expect(k8sClientUncached.Create(ctx, byoHost)).To(Succeed())
+		WaitForObjectsToBePopulatedInCache(byoHost)
+
+		csr := reconcileCSR(builder.CertificateSigningRequest(renewalCSRName, hostUser, infrastructurev1beta1.HostsGroup, 2048).
+			WithRequester(hostUser, hostGroups...).
+			WithUsages(certv1.UsageDigitalSignature, certv1.UsageClientAuth))
+		Expect(csr.Status.Conditions).To(ConsistOf(approved))
+	})
+
+	It("should deny the renewal CSR of a migrated host when requester is legacy or has a mismatched registrationID", func() {
+		k8sClientUncached, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		byoHost := &infrastructurev1beta1.ByoHost{
+			ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: hostNamespace},
+			Spec:       infrastructurev1beta1.ByoHostSpec{RegistrationID: registrationID},
+		}
+		Expect(k8sClientUncached.Create(ctx, byoHost)).To(Succeed())
+		WaitForObjectsToBePopulatedInCache(byoHost)
+
+		By("denying a legacy requester renewing with legacy CN")
+		csr := reconcileCSR(builder.CertificateSigningRequest(renewalCSRName, legacyHostUser, infrastructurev1beta1.HostsGroup, 2048).
+			WithRequester(legacyHostUser, hostGroups...).
+			WithUsages(certv1.UsageDigitalSignature, certv1.UsageClientAuth))
+		Expect(csr.Status.Conditions).To(HaveLen(1))
+		Expect(csr.Status.Conditions[0].Type).To(Equal(certv1.CertificateDenied))
+		Expect(csr.Status.Conditions[0].Message).To(ContainSubstring("current registration ID"))
+
+		By("denying a legacy requester renewing with current registrationID CN")
+		csr = reconcileCSR(builder.CertificateSigningRequest(renewalCSRName+"-2", hostUser, infrastructurev1beta1.HostsGroup, 2048).
+			WithRequester(legacyHostUser, hostGroups...).
+			WithUsages(certv1.UsageDigitalSignature, certv1.UsageClientAuth))
+		Expect(csr.Status.Conditions).To(HaveLen(1))
+		Expect(csr.Status.Conditions[0].Type).To(Equal(certv1.CertificateDenied))
+		Expect(csr.Status.Conditions[0].Message).To(ContainSubstring("current registration ID"))
+
+		By("denying a mismatched registrationID requester")
+		otherHostUser := infrastructurev1beta1.HostUsernameWithRegistrationID(hostNamespace, hostName, newRegistrationID)
+		csr = reconcileCSR(builder.CertificateSigningRequest(renewalCSRName+"-3", otherHostUser, infrastructurev1beta1.HostsGroup, 2048).
+			WithRequester(otherHostUser, hostGroups...).
+			WithUsages(certv1.UsageDigitalSignature, certv1.UsageClientAuth))
+		Expect(csr.Status.Conditions).To(HaveLen(1))
+		Expect(csr.Status.Conditions[0].Type).To(Equal(certv1.CertificateDenied))
+		Expect(csr.Status.Conditions[0].Message).To(ContainSubstring("current registration ID"))
+
+		By("denying a matching requester requesting a different registrationID in CN")
+		csr = reconcileCSR(builder.CertificateSigningRequest(renewalCSRName+"-4", otherHostUser, infrastructurev1beta1.HostsGroup, 2048).
+			WithRequester(hostUser, hostGroups...).
+			WithUsages(certv1.UsageDigitalSignature, certv1.UsageClientAuth))
+		Expect(csr.Status.Conditions).To(HaveLen(1))
+		Expect(csr.Status.Conditions[0].Type).To(Equal(certv1.CertificateDenied))
+		Expect(csr.Status.Conditions[0].Message).To(ContainSubstring("the requester"))
+	})
+
+	It("should auto-migrate an unmigrated ByoHost when its legacy agent renews with a valid registrationID in CN", func() {
+		k8sClientUncached, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		byoHost := &infrastructurev1beta1.ByoHost{
+			ObjectMeta: v1.ObjectMeta{
+				Name:      hostName,
+				Namespace: hostNamespace,
+				Labels:    map[string]string{"env": "prod"},
+			},
+		}
+		Expect(k8sClientUncached.Create(ctx, byoHost)).To(Succeed())
+		WaitForObjectsToBePopulatedInCache(byoHost)
+
+		legacyRB := &rbacv1.RoleBinding{
+			ObjectMeta: v1.ObjectMeta{
+				Name:      "byohost-editor-" + hostName,
+				Namespace: hostNamespace,
+			},
+			RoleRef: rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "ClusterRole",
+				Name:     "byoh-byohost-editor-role",
+			},
+			Subjects: []rbacv1.Subject{{
+				APIGroup: rbacv1.GroupName,
+				Kind:     rbacv1.UserKind,
+				Name:     legacyHostUser,
+			}},
+		}
+		Expect(k8sClientUncached.Create(ctx, legacyRB)).To(Succeed())
+		WaitForObjectsToBePopulatedInCache(legacyRB)
+
+		migratedHostUser := infrastructurev1beta1.HostUsernameWithRegistrationID(hostNamespace, hostName, newRegistrationID)
+		csr := reconcileCSR(builder.CertificateSigningRequest(renewalCSRName, migratedHostUser, infrastructurev1beta1.HostsGroup, 2048).
+			WithRequester(legacyHostUser, hostGroups...).
+			WithUsages(certv1.UsageDigitalSignature, certv1.UsageClientAuth))
+		Expect(csr.Status.Conditions).To(ConsistOf(approved))
+
+		updatedHost := &infrastructurev1beta1.ByoHost{}
+		Expect(k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: hostName}, updatedHost)).To(Succeed())
+		Expect(updatedHost.Spec.RegistrationID).To(Equal(newRegistrationID))
+		Expect(updatedHost.Labels).To(Equal(map[string]string{"env": "prod"}))
+
+		updatedRB := &rbacv1.RoleBinding{}
+		Expect(k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: "byohost-editor-" + hostName}, updatedRB)).To(Succeed())
+		Expect(updatedRB.Subjects).To(ConsistOf(rbacv1.Subject{
+			APIGroup: rbacv1.GroupName,
+			Kind:     rbacv1.UserKind,
+			Name:     migratedHostUser,
+		}))
+	})
+
+	It("should approve a legacy renewal CSR for an unmigrated ByoHost for skew compatibility", func() {
+		k8sClientUncached, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		byoHost := &infrastructurev1beta1.ByoHost{ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: hostNamespace}}
+		Expect(k8sClientUncached.Create(ctx, byoHost)).To(Succeed())
+		WaitForObjectsToBePopulatedInCache(byoHost)
+
+		csr := reconcileCSR(builder.CertificateSigningRequest(renewalCSRName, legacyHostUser, infrastructurev1beta1.HostsGroup, 2048).
+			WithRequester(legacyHostUser, hostGroups...).
+			WithUsages(certv1.UsageDigitalSignature, certv1.UsageClientAuth))
+		Expect(csr.Status.Conditions).To(ConsistOf(approved))
+
+		updatedHost := &infrastructurev1beta1.ByoHost{}
+		Expect(k8sClientUncached.Get(ctx, types.NamespacedName{Namespace: hostNamespace, Name: hostName}, updatedHost)).To(Succeed())
+		Expect(updatedHost.Spec.RegistrationID).To(BeEmpty())
+	})
+
+	It("should deny a renewal CSR with a registrationID requester when the ByoHost is unmigrated", func() {
 		k8sClientUncached, err := client.New(cfg, client.Options{Scheme: scheme.Scheme})
 		Expect(err).NotTo(HaveOccurred())
 		byoHost := &infrastructurev1beta1.ByoHost{ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: hostNamespace}}
@@ -217,7 +409,9 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		csr := reconcileCSR(builder.CertificateSigningRequest(renewalCSRName, hostUser, infrastructurev1beta1.HostsGroup, 2048).
 			WithRequester(hostUser, hostGroups...).
 			WithUsages(certv1.UsageDigitalSignature, certv1.UsageClientAuth))
-		Expect(csr.Status.Conditions).To(ConsistOf(approved))
+		Expect(csr.Status.Conditions).To(HaveLen(1))
+		Expect(csr.Status.Conditions[0].Type).To(Equal(certv1.CertificateDenied))
+		Expect(csr.Status.Conditions[0].Message).To(ContainSubstring("unmigrated ByoHost"))
 	})
 
 	It("should deny the renewal CSR of a host when its ByoHost does not exist", func() {
@@ -277,11 +471,35 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		Entry("with a host name with a colon", func() *builder.CertificateSigningRequestBuilder {
 			return builder.CertificateSigningRequest(csrName, "byoh:host:"+hostNamespace+":my:host", infrastructurev1beta1.HostsGroup, 2048).
 				WithRequester(bootstrapUser, bootstrapGroups...)
-		}, `the host name "my:host" in the common name is invalid`),
+		}, `the registration ID "host" in the common name is invalid`),
+		Entry("with too many colons in the common name", func() *builder.CertificateSigningRequestBuilder {
+			return builder.CertificateSigningRequest(csrName, "byoh:host:"+hostNamespace+":my:host:extra", infrastructurev1beta1.HostsGroup, 2048).
+				WithRequester(bootstrapUser, bootstrapGroups...)
+		}, "the common name must be byoh:host:<namespace>:<host name>[:<registration ID>]"),
 		Entry("with an empty host name", func() *builder.CertificateSigningRequestBuilder {
 			return builder.CertificateSigningRequest(csrName, "byoh:host:"+hostNamespace+":", infrastructurev1beta1.HostsGroup, 2048).
 				WithRequester(bootstrapUser, bootstrapGroups...)
 		}, "in the common name is invalid"),
+		Entry("for a bootstrap CSR without a registration ID", func() *builder.CertificateSigningRequestBuilder {
+			return builder.CertificateSigningRequest(csrName, legacyHostUser, infrastructurev1beta1.HostsGroup, 2048).
+				WithRequester(bootstrapUser, bootstrapGroups...)
+		}, "the common name of a bootstrap CSR must include a registration ID"),
+		Entry("with an invalid registration ID in the common name", func() *builder.CertificateSigningRequestBuilder {
+			return builder.CertificateSigningRequest(csrName, "byoh:host:"+hostNamespace+":"+hostName+":INVALID_ID", infrastructurev1beta1.HostsGroup, 2048).
+				WithRequester(bootstrapUser, bootstrapGroups...)
+		}, `the registration ID "INVALID_ID" in the common name is invalid`),
+		Entry("with nil expirationSeconds", func() *builder.CertificateSigningRequestBuilder {
+			return hostCSR().WithExpirationSeconds(nil)
+		}, "expirationSeconds must be set and between 1 and 7776000 seconds"),
+		Entry("with zero expirationSeconds", func() *builder.CertificateSigningRequestBuilder {
+			return hostCSR().WithExpirationSeconds(ptr.To[int32](0))
+		}, "expirationSeconds must be set and between 1 and 7776000 seconds"),
+		Entry("with negative expirationSeconds", func() *builder.CertificateSigningRequestBuilder {
+			return hostCSR().WithExpirationSeconds(ptr.To[int32](-1))
+		}, "expirationSeconds must be set and between 1 and 7776000 seconds"),
+		Entry("with expirationSeconds exceeding 90 days", func() *builder.CertificateSigningRequestBuilder {
+			return hostCSR().WithExpirationSeconds(ptr.To[int32](maxCSRExpirationSeconds + 1))
+		}, "expirationSeconds must be set and between 1 and 7776000 seconds"),
 		Entry("with an organizational unit", func() *builder.CertificateSigningRequestBuilder {
 			return hostCSR().WithExtraNames(pkix.AttributeTypeAndValue{Type: asn1.ObjectIdentifier{2, 5, 4, 11}, Value: "system:masters"})
 		}, "the subject must have only one organization and one common name"),
@@ -325,6 +543,78 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 			return hostCSR().WithRequester("kubernetes-admin", "kubeadm:cluster-admins", "system:authenticated")
 		}, "the requester"),
 	)
+
+	Context("When MaxCSRExpiration is customized", func() {
+		It("should enforce a custom shorter MaxCSRExpiration limit (30 days)", func() {
+			const thirtyDaysSeconds int32 = 30 * 24 * 60 * 60
+			customReconciler := &controllers.ByoAdmissionReconciler{
+				ClientSet:        clientSetFake,
+				Client:           byoAdmissionReconciler.Client,
+				MaxCSRExpiration: 30 * 24 * time.Hour,
+			}
+
+			By("denying a CSR exceeding 30 days")
+			deniedCSR, err := hostCSR().WithExpirationSeconds(ptr.To[int32](thirtyDaysSeconds + 1)).Build()
+			Expect(err).NotTo(HaveOccurred())
+			deniedCSR.Name = csrName + "-over30d"
+			deniedCSR.UID = csrUID
+			_, err = clientSetFake.CertificatesV1().CertificateSigningRequests().Create(ctx, deniedCSR, v1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(clientSetFake.CertificatesV1().CertificateSigningRequests().Delete(ctx, deniedCSR.Name, v1.DeleteOptions{})).To(Succeed())
+			})
+
+			_, err = customReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: deniedCSR.Name}})
+			Expect(err).NotTo(HaveOccurred())
+			updatedDenied, err := clientSetFake.CertificatesV1().CertificateSigningRequests().Get(ctx, deniedCSR.Name, v1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updatedDenied.Status.Conditions).To(HaveLen(1))
+			Expect(updatedDenied.Status.Conditions[0].Type).To(Equal(certv1.CertificateDenied))
+			Expect(updatedDenied.Status.Conditions[0].Message).To(ContainSubstring("expirationSeconds must be set and between 1 and 2592000 seconds"))
+
+			By("approving a CSR at exactly 30 days")
+			allowedCSR, err := hostCSR().WithExpirationSeconds(ptr.To[int32](thirtyDaysSeconds)).Build()
+			Expect(err).NotTo(HaveOccurred())
+			allowedCSR.Name = csrName + "-30d"
+			allowedCSR.UID = csrUID
+			_, err = clientSetFake.CertificatesV1().CertificateSigningRequests().Create(ctx, allowedCSR, v1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(clientSetFake.CertificatesV1().CertificateSigningRequests().Delete(ctx, allowedCSR.Name, v1.DeleteOptions{})).To(Succeed())
+			})
+
+			_, err = customReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: allowedCSR.Name}})
+			Expect(err).NotTo(HaveOccurred())
+			updatedAllowed, err := clientSetFake.CertificatesV1().CertificateSigningRequests().Get(ctx, allowedCSR.Name, v1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updatedAllowed.Status.Conditions).To(ConsistOf(approved))
+		})
+
+		It("should allow a custom longer MaxCSRExpiration limit (180 days)", func() {
+			const oneHundredTwentyDaysSeconds int32 = 120 * 24 * 60 * 60
+			customReconciler := &controllers.ByoAdmissionReconciler{
+				ClientSet:        clientSetFake,
+				Client:           byoAdmissionReconciler.Client,
+				MaxCSRExpiration: 180 * 24 * time.Hour,
+			}
+
+			allowedCSR, err := hostCSR().WithExpirationSeconds(ptr.To[int32](oneHundredTwentyDaysSeconds)).Build()
+			Expect(err).NotTo(HaveOccurred())
+			allowedCSR.Name = csrName + "-120d"
+			allowedCSR.UID = csrUID
+			_, err = clientSetFake.CertificatesV1().CertificateSigningRequests().Create(ctx, allowedCSR, v1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(clientSetFake.CertificatesV1().CertificateSigningRequests().Delete(ctx, allowedCSR.Name, v1.DeleteOptions{})).To(Succeed())
+			})
+
+			_, err = customReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: allowedCSR.Name}})
+			Expect(err).NotTo(HaveOccurred())
+			updatedAllowed, err := clientSetFake.CertificatesV1().CertificateSigningRequests().Get(ctx, allowedCSR.Name, v1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updatedAllowed.Status.Conditions).To(ConsistOf(approved))
+		})
+	})
 
 	It("should truncate the values of the CSR in the message", func() {
 		longName := strings.Repeat("x", 1000)
@@ -452,6 +742,15 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 			Entry("when the token is bound to the host of the name in another namespace", func(token *corev1.Secret) {
 				token.Annotations[infrastructurev1beta1.BootstrapTokenHostNamespaceAnnotation] = "another-namespace"
 			}, "the bootstrap token abcdef is for the host another-namespace/my-host, not my-namespace/my-host"),
+			Entry("when the token has no registration ID", func(token *corev1.Secret) {
+				delete(token.Annotations, infrastructurev1beta1.BootstrapTokenRegistrationIDAnnotation)
+			}, "the bootstrap token abcdef has no valid registration ID"),
+			Entry("when the token has an invalid registration ID", func(token *corev1.Secret) {
+				token.Annotations[infrastructurev1beta1.BootstrapTokenRegistrationIDAnnotation] = "BAD"
+			}, "the bootstrap token abcdef has no valid registration ID"),
+			Entry("when the token is bound to another registration ID", func(token *corev1.Secret) {
+				token.Annotations[infrastructurev1beta1.BootstrapTokenRegistrationIDAnnotation] = newRegistrationID
+			}, "the bootstrap token abcdef is for registration ID "+newRegistrationID+", not "+registrationID),
 			Entry("when the token has been used for another CSR, such as the CSR of the same name deleted and created again", func(token *corev1.Secret) {
 				token.Annotations[infrastructurev1beta1.BootstrapTokenCSRUIDAnnotation] = "another-uid"
 			}, "the bootstrap token abcdef has been used for another CSR, whose UID is another-uid"),
@@ -715,7 +1014,10 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 		})
 
 		It("should keep an existing matching RoleBinding owned by the host's ByoHost without modifying it", func() {
-			byoHost := &infrastructurev1beta1.ByoHost{ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: hostNamespace}}
+			byoHost := &infrastructurev1beta1.ByoHost{
+				ObjectMeta: v1.ObjectMeta{Name: hostName, Namespace: hostNamespace},
+				Spec:       infrastructurev1beta1.ByoHostSpec{RegistrationID: registrationID},
+			}
 			Expect(k8sClientUncached.Create(ctx, byoHost)).To(Succeed())
 			WaitForObjectsToBePopulatedInCache(byoHost)
 
@@ -982,15 +1284,25 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 					Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, csr))).To(Succeed())
 				})
 			}
+
+			By("host with positive expirationSeconds longer than 90 days (max enforced by ByoAdmission)")
+			longCSR := newCSR(certv1.KubeAPIServerClientSignerName, []certv1.KeyUsage{certv1.UsageClientAuth})
+			longCSR.Spec.ExpirationSeconds = ptr.To[int32](365 * 24 * 60 * 60)
+			Expect(hostClient.Create(ctx, longCSR)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClientUncached.Delete(ctx, longCSR))).To(Succeed())
+			})
 		})
 
-		It("should reject CSRs with disallowed signer or usages from byoh:hosts and system:bootstrappers:byoh", func() {
+		It("should reject CSRs with disallowed signer, usages, or expirationSeconds from byoh:hosts and system:bootstrappers:byoh", func() {
 			for _, tc := range []struct {
-				name            string
-				cli             client.Client
-				signerName      string
-				usages          []certv1.KeyUsage
-				expectedMessage string
+				name              string
+				cli               client.Client
+				signerName        string
+				usages            []certv1.KeyUsage
+				expirationSeconds *int32
+				setExpiration     bool
+				expectedMessage   string
 			}{
 				{
 					name:            "host with kubelet-serving signer",
@@ -1027,9 +1339,30 @@ var _ = Describe("Controllers/ByoadmissionController", func() {
 					usages:          []certv1.KeyUsage{certv1.UsageDigitalSignature},
 					expectedMessage: "BYOH requesters may only create CSRs with client auth usages",
 				},
+				{
+					name:              "host without expirationSeconds",
+					cli:               hostClient,
+					signerName:        certv1.KubeAPIServerClientSignerName,
+					usages:            []certv1.KeyUsage{certv1.UsageClientAuth},
+					expirationSeconds: nil,
+					setExpiration:     true,
+					expectedMessage:   "BYOH requesters may only create CSRs with a positive expirationSeconds",
+				},
+				{
+					name:              "bootstrap token without expirationSeconds",
+					cli:               bootstrapClient,
+					signerName:        certv1.KubeAPIServerClientSignerName,
+					usages:            []certv1.KeyUsage{certv1.UsageClientAuth},
+					expirationSeconds: nil,
+					setExpiration:     true,
+					expectedMessage:   "BYOH requesters may only create CSRs with a positive expirationSeconds",
+				},
 			} {
 				By(tc.name)
 				csr := newCSR(tc.signerName, tc.usages)
+				if tc.setExpiration {
+					csr.Spec.ExpirationSeconds = tc.expirationSeconds
+				}
 				err := tc.cli.Create(ctx, csr)
 				Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected Forbidden for %s, got %v", tc.name, err)
 				Expect(err.Error()).To(ContainSubstring(tc.expectedMessage))
