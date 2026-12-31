@@ -4,6 +4,8 @@
 package cloudinit_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"fmt"
 	"io/fs"
@@ -15,7 +17,6 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/agent/cloudinit"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/agent/registration"
-	"github.com/superbrothers/cluster-api-provider-bringyourownhost/common"
 )
 
 var (
@@ -117,7 +118,7 @@ runCmd:
 	It("should be able to write gziped content", func() {
 		fileName := path.Join(workDir, "file-4.txt")
 		fileContent := "some-content-4"
-		fileGzipContent, err := common.GzipData([]byte(fileContent))
+		fileGzipContent, err := gzipData([]byte(fileContent))
 		Expect(err).NotTo(HaveOccurred())
 		fileGzipBase64Content := base64.StdEncoding.EncodeToString(fileGzipContent)
 
@@ -163,3 +164,23 @@ runCmd:
 		Expect(err).ToNot(HaveOccurred())
 	})
 })
+
+// gzipData compresses the data bytes
+func gzipData(data []byte) ([]byte, error) {
+	var b bytes.Buffer
+	gz := gzip.NewWriter(&b)
+
+	if _, err := gz.Write(data); err != nil {
+		return nil, err
+	}
+
+	if err := gz.Flush(); err != nil {
+		return nil, err
+	}
+
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+
+	return b.Bytes(), nil
+}
