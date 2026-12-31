@@ -241,9 +241,9 @@ func rewriteServerForKindNetwork(ctx context.Context, dockerClient *client.Clien
 
 // StartWithSystemd creates host containers running byoh-hostagent as a systemd
 // service (using packaging/byoh-hostagent/byoh-hostagent.service), registers
-// them against bootstrapClusterProxy, labels them by role, and starts the
-// control plane endpoint.
-func (h *byoHosts) StartWithSystemd(ctx context.Context, namespace string, hosts []byoHost) {
+// them against targetProxy, the kind cluster of the hosts, labels them by role,
+// and starts the control plane endpoint.
+func (h *byoHosts) StartWithSystemd(ctx context.Context, targetProxy framework.ClusterProxy, namespace string, hosts []byoHost) {
 	Expect(h.controlPlaneEndpointIP).To(BeEmpty(), "the hosts are already started")
 	var controlPlaneHosts []string
 	for _, host := range hosts {
@@ -255,10 +255,10 @@ func (h *byoHosts) StartWithSystemd(ctx context.Context, namespace string, hosts
 	Expect(controlPlaneHosts).NotTo(BeEmpty(), "no control plane hosts for the control plane endpoint")
 
 	for _, host := range hosts {
-		h.startSystemdHost(ctx, bootstrapClusterProxy, namespace, host, true)
+		h.startSystemdHost(ctx, targetProxy, namespace, host, true)
 	}
 	for _, host := range hosts {
-		labelByoHostOnCluster(ctx, bootstrapClusterProxy, namespace, host)
+		labelByoHostOnCluster(ctx, targetProxy, namespace, host)
 	}
 
 	h.startControlPlaneEndpoint(ctx, controlPlaneHosts)
@@ -285,7 +285,7 @@ func (h *byoHosts) AddWithSystemd(ctx context.Context, targetProxy framework.Clu
 func (h *byoHosts) startSystemdHost(ctx context.Context, targetProxy framework.ClusterProxy, namespace string, host byoHost, rewriteToKind bool) {
 	runner := ByoHostRunner{
 		Context:          ctx,
-		clusterConName:   clusterConName,
+		clusterConName:   h.kindClusterName,
 		ByoHostName:      host.Name,
 		Namespace:        namespace,
 		DockerClient:     h.dockerClient,
@@ -298,13 +298,7 @@ func (h *byoHosts) startSystemdHost(ctx context.Context, targetProxy framework.C
 	Expect(h.dockerClient.ContainerStart(ctx, byohost.ID, container.StartOptions{})).To(Succeed())
 	runner.waitForSystemd(byohost.ID)
 
-	Expect(copyToContainer(ctx, h.dockerClient, cpConfig{
-		sourcePath: pathToHostAgentBinary,
-		destPath:   hostAgentSystemdBinaryPath,
-		container:  byohost.ID,
-	})).To(Succeed())
-	_, _, err = execInContainer(ctx, h.dockerClient, byohost.ID, []string{"chmod", "0755", hostAgentSystemdBinaryPath})
-	Expect(err).NotTo(HaveOccurred())
+	h.installSystemdAgentBinary(ctx, byohost.ID)
 
 	unitSourcePath := filepath.Join("..", "..", "packaging", "byoh-hostagent", "byoh-hostagent.service")
 	Expect(unitSourcePath).To(BeAnExistingFile(), "byoh-hostagent.service unit file not found")
@@ -323,11 +317,32 @@ func (h *byoHosts) startSystemdHost(ctx context.Context, targetProxy framework.C
 	bootstrapData := generateBootstrapKubeconfigForCluster(ctx, targetProxy, namespace, host.Name)
 	kubeconfigBytes := []byte(bootstrapData)
 	if rewriteToKind {
-		kubeconfigBytes = rewriteServerForKindNetwork(ctx, h.dockerClient, clusterConName, bootstrapData)
+		kubeconfigBytes = rewriteServerForKindNetwork(ctx, h.dockerClient, h.kindClusterName, bootstrapData)
 	}
 	Expect(copyBytesToContainer(ctx, h.dockerClient, byohost.ID, hostAgentSystemdBootstrapPath, kubeconfigBytes, execFileModePrivate)).To(Succeed())
 
 	_, _, err = execInContainer(ctx, h.dockerClient, byohost.ID, shellCommand("systemctl daemon-reload && systemctl enable --now "+hostAgentSystemdServiceName))
+	Expect(err).NotTo(HaveOccurred())
+}
+
+// installSystemdAgentBinary copies the binary of the agent into the host.
+func (h *byoHosts) installSystemdAgentBinary(ctx context.Context, containerName string) {
+	Expect(copyToContainer(ctx, h.dockerClient, cpConfig{
+		sourcePath: h.agentBinary,
+		destPath:   hostAgentSystemdBinaryPath,
+		container:  containerName,
+	})).To(Succeed())
+	_, _, err := execInContainer(ctx, h.dockerClient, containerName, []string{"chmod", "0755", hostAgentSystemdBinaryPath})
+	Expect(err).NotTo(HaveOccurred())
+}
+
+// UpgradeSystemdAgent replaces the binary of the agent on hostName with
+// agentBinary and restarts byoh-hostagent.service, as the package does.
+func (h *byoHosts) UpgradeSystemdAgent(ctx context.Context, hostName string) {
+	_, _, err := execInContainer(ctx, h.dockerClient, hostName, []string{systemctlCmd, "stop", hostAgentSystemdServiceName})
+	Expect(err).NotTo(HaveOccurred())
+	h.installSystemdAgentBinary(ctx, hostName)
+	_, _, err = execInContainer(ctx, h.dockerClient, hostName, []string{systemctlCmd, "start", hostAgentSystemdServiceName})
 	Expect(err).NotTo(HaveOccurred())
 }
 

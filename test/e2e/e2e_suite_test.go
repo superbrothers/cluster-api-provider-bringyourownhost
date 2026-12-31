@@ -22,8 +22,10 @@ import (
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/test/builder"
 	certv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/client-go/tools/clientcmd"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/test/framework"
@@ -44,6 +46,12 @@ const (
 	// and to.
 	KubernetesVersionUpgradeFrom = "KUBERNETES_VERSION_UPGRADE_FROM"
 	KubernetesVersionUpgradeTo   = "KUBERNETES_VERSION_UPGRADE_TO"
+
+	// ByohVersionUpgradeFrom is the release of BYOH that the provider upgrade
+	// spec upgrades from.
+	ByohVersionUpgradeFrom = "BYOH_VERSION_UPGRADE_FROM"
+	// byohReleaseURL is the URL of the files of the releases of BYOH.
+	byohReleaseURL = "https://github.com/superbrothers/cluster-api-provider-bringyourownhost/releases/download"
 
 	// controllerImageEnv is the variable of the image of the manager of BYOH.
 	// make test-e2e sets it to the image that it builds with the ID of the
@@ -126,7 +134,7 @@ var _ = SynchronizedBeforeSuite(func() []byte {
 	Byf("Creating a clusterctl local repository into %q", artifactFolder)
 	clusterctlConfigPath = createClusterctlLocalRepository(e2eConfig, filepath.Join(artifactFolder, "repository"))
 	if image := os.Getenv(controllerImageEnv); image != "" {
-		expectControllerImageInRepository(filepath.Join(artifactFolder, "repository"), image)
+		expectControllerImageInRepository(filepath.Join(artifactFolder, "repository"), currentByohVersion(e2eConfig), image)
 	}
 
 	By("Setting up the bootstrap cluster")
@@ -225,7 +233,43 @@ func loadE2EConfig(configPath string) *clusterctl.E2EConfig {
 	if image := os.Getenv(controllerImageEnv); image != "" {
 		setControllerImage(config, image)
 	}
+	addByohUpgradeFromVersion(config)
 	return config
+}
+
+// byohProvider returns the provider of BYOH in the config.
+func byohProvider(config *clusterctl.E2EConfig) *clusterctl.ProviderConfig {
+	for i := range config.Providers {
+		if config.Providers[i].Name == byohProviderName {
+			return &config.Providers[i]
+		}
+	}
+	Fail("The e2e config has no provider " + byohProviderName)
+	return nil
+}
+
+// currentByohVersion returns the version of BYOH under test, which is the first
+// one in the config.
+func currentByohVersion(config *clusterctl.E2EConfig) string {
+	return byohProvider(config).Versions[0].Name
+}
+
+// addByohUpgradeFromVersion adds the release that the provider upgrade spec
+// upgrades from to the versions of BYOH, so that the version is only in one
+// variable. clusterctl uses the latest version unless a spec gives another one,
+// which is the version under test.
+func addByohUpgradeFromVersion(config *clusterctl.E2EConfig) {
+	provider := byohProvider(config)
+	Expect(provider.Versions).To(HaveLen(1), "The e2e config must have only the version of %s under test", byohProviderName)
+	from := config.MustGetVariable(ByohVersionUpgradeFrom)
+	Expect(version.MustParseSemantic(from).LessThan(version.MustParseSemantic(provider.Versions[0].Name))).To(BeTrue(),
+		"The version under test %s must be later than %s=%s", provider.Versions[0].Name, ByohVersionUpgradeFrom, from)
+	provider.Versions = append(provider.Versions, clusterctl.ProviderVersionSource{
+		Name:  from,
+		Value: byohReleaseURL + "/" + from + "/infrastructure-components.yaml",
+		Type:  clusterctl.URLSource,
+		Files: provider.Versions[0].Files,
+	})
 }
 
 // setControllerImage replaces the image of the manager of BYOH in the config
@@ -245,10 +289,10 @@ func setControllerImage(config *clusterctl.E2EConfig, image string) {
 			continue
 		}
 		for j := range config.Providers[i].Versions {
-			version := &config.Providers[i].Versions[j]
+			source := &config.Providers[i].Versions[j]
 			// After the replacements in the config, which may also replace
 			// another image with configControllerImage.
-			version.Replacements = append(version.Replacements, clusterctl.ComponentReplacement{Old: configControllerImage, New: image})
+			source.Replacements = append(source.Replacements, clusterctl.ComponentReplacement{Old: configControllerImage, New: image})
 			replaced = true
 		}
 	}
@@ -256,11 +300,11 @@ func setControllerImage(config *clusterctl.E2EConfig, image string) {
 	Expect(replaced).To(BeTrue(), "The e2e config has no versions of the provider %s", byohProviderName)
 }
 
-// expectControllerImageInRepository checks that the manifests of BYOH in the
-// clusterctl local repository run the given image, as the manager would run
-// another image if the kustomization of the manager set another one.
-func expectControllerImageInRepository(repositoryFolder, image string) {
-	components, err := filepath.Glob(filepath.Join(repositoryFolder, "infrastructure-"+byohProviderName, "*", "components.yaml"))
+// expectControllerImageInRepository checks that the manifests of the version of
+// BYOH in the clusterctl local repository run the given image, as the manager
+// would run another image if the kustomization of the manager set another one.
+func expectControllerImageInRepository(repositoryFolder, byohVersion, image string) {
+	components, err := filepath.Glob(filepath.Join(repositoryFolder, "infrastructure-"+byohProviderName, byohVersion, "components.yaml"))
 	Expect(err).NotTo(HaveOccurred())
 	Expect(components).NotTo(BeEmpty(), "No manifests of %s in the clusterctl local repository %s", byohProviderName, repositoryFolder)
 	for _, path := range components {
@@ -410,15 +454,27 @@ func generateBootstrapKubeconfig(ctx context.Context, clusterProxy framework.Clu
 
 // waitForBootstrapKubeconfig waits until the BootstrapKubeconfig refers to the
 // Secret with the bootstrap kubeconfig, and returns the bootstrap kubeconfig.
+// The manager of v0.6 has it in status.bootstrapKubeconfigData instead, which
+// the CRD of the later versions does not have.
 func waitForBootstrapKubeconfig(ctx context.Context, clusterProxy framework.ClusterProxy, key types.NamespacedName) string {
-	bootstrapKubeconfig := &infraproviderv1.BootstrapKubeconfig{}
+	bootstrapKubeconfig := &unstructured.Unstructured{}
+	bootstrapKubeconfig.SetGroupVersionKind(infraproviderv1.GroupVersion.WithKind("BootstrapKubeconfig"))
+	var secretName, data string
 	Eventually(func(g Gomega) {
 		g.Expect(clusterProxy.GetClient().Get(ctx, key, bootstrapKubeconfig)).To(Succeed())
-		g.Expect(bootstrapKubeconfig.Status.BootstrapKubeconfigSecret).NotTo(BeNil())
-	}, "2m", "1s").Should(Succeed(), "BootstrapKubeconfig %s did not get status.bootstrapKubeconfigSecret", key)
+		var err error
+		data, _, err = unstructured.NestedString(bootstrapKubeconfig.Object, "status", "bootstrapKubeconfigData")
+		g.Expect(err).NotTo(HaveOccurred())
+		secretName, _, err = unstructured.NestedString(bootstrapKubeconfig.Object, "status", "bootstrapKubeconfigSecret", "name")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(data + secretName).NotTo(BeEmpty())
+	}, "2m", "1s").Should(Succeed(), "BootstrapKubeconfig %s did not get the bootstrap kubeconfig", key)
+	if data != "" {
+		return data
+	}
 
 	secret := &corev1.Secret{}
-	secretKey := types.NamespacedName{Namespace: key.Namespace, Name: bootstrapKubeconfig.Status.BootstrapKubeconfigSecret.Name}
+	secretKey := types.NamespacedName{Namespace: key.Namespace, Name: secretName}
 	Expect(clusterProxy.GetClient().Get(ctx, secretKey, secret)).To(Succeed())
 	return string(secret.Data[infraproviderv1.BootstrapKubeconfigSecretKey])
 }

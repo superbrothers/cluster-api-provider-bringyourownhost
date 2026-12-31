@@ -260,10 +260,17 @@ func prepareCertificateRenewal(ctx context.Context, logger logr.Logger, config *
 
 // newFreshClientFunc returns a factory that creates a fresh controller-runtime
 // client from a copy of config so that newly written client certificates on
-// disk are loaded immediately without waiting for transport cache refresh.
+// disk are loaded immediately without waiting for transport cache refresh. The
+// copy has the content of the certificate instead of its path, as client-go
+// shares the connections of the clients with the same path, and reads the file
+// again only every 5 minutes.
 func newFreshClientFunc(config *rest.Config) func() (client.Client, func(), error) {
 	return func() (client.Client, func(), error) {
 		copied := rest.CopyConfig(config)
+		if err := rest.LoadTLSFiles(copied); err != nil {
+			return nil, nil, err
+		}
+		copied.CertFile, copied.KeyFile = "", ""
 		httpClient, err := rest.HTTPClientFor(copied)
 		if err != nil {
 			return nil, nil, err
