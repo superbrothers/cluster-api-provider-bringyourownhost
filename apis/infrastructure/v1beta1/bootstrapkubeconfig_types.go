@@ -38,6 +38,15 @@ const (
 	BootstrapTokenHostNamespaceAnnotation = "byoh.infrastructure.cluster.x-k8s.io/host-namespace" //nolint:gosec // An annotation key, not a credential.
 	BootstrapTokenHostNameAnnotation      = "byoh.infrastructure.cluster.x-k8s.io/host-name"      //nolint:gosec // An annotation key, not a credential.
 
+	// BootstrapTokenRegistrationIDAnnotation is the annotation of the Secret of
+	// a bootstrap token of BYOH with the registration ID that the host must use
+	// in its initial CSR common name.
+	BootstrapTokenRegistrationIDAnnotation = "byoh.infrastructure.cluster.x-k8s.io/registration-id" //nolint:gosec // An annotation key, not a credential.
+
+	// BootstrapKubeconfigRegistrationExtension is the kubeconfig context
+	// extension name used to pass the registration ID to the host agent.
+	BootstrapKubeconfigRegistrationExtension = "byoh.infrastructure.cluster.x-k8s.io/registration"
+
 	// BootstrapTokenCSRUIDAnnotation is the annotation of the Secret of a
 	// bootstrap token of BYOH with the UID of the CSR that ByoAdmission has
 	// approved for the token. A token is used for one CSR only, and the UID

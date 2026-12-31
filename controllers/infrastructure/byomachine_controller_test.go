@@ -1628,6 +1628,113 @@ var _ = Describe("Controllers/ByomachineController", func() {
 
 			Expect(apierrors.IsNotFound(k8sClientUncached.Get(ctx, byoMachineLookupKey, &infrastructurev1beta1.ByoMachine{}))).To(BeTrue())
 		})
+
+		It("should bind secret reader RoleBinding to registrationID and revoke old certificate access upon rotation", func() {
+			const (
+				oldRegID = "0123456789abcdef"
+				newRegID = "fedcba9876543210"
+			)
+
+			bootstrapSecretName := "bootstrap-data-rot-" + util.RandomString(6)
+			bootstrapSecret := builder.Secret(defaultNamespace, bootstrapSecretName).Build()
+			bootstrapSecret.GenerateName = ""
+			bootstrapSecret.Name = bootstrapSecretName
+			Expect(k8sClientUncached.Create(ctx, bootstrapSecret)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClientUncached.Delete(ctx, bootstrapSecret)
+			})
+			machinePatch, err := patch.NewHelper(machine, k8sClientUncached)
+			Expect(err).NotTo(HaveOccurred())
+			machine.Spec.Bootstrap.DataSecretName = ptr.To(bootstrapSecretName)
+			Expect(machinePatch.Patch(ctx, machine)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(machine, func(object client.Object) bool {
+				return ptr.Deref(object.(*clusterv1.Machine).Spec.Bootstrap.DataSecretName, "") == bootstrapSecretName
+			})
+
+			// Create a ByoHost with initial registrationID before attachment.
+			byoHost = builder.ByoHost(defaultNamespace, "byohost-rot-"+util.RandomString(6)).Build()
+			byoHost.Spec.RegistrationID = oldRegID
+			Expect(k8sClientUncached.Create(ctx, byoHost)).To(Succeed())
+			WaitForObjectsToBePopulatedInCache(byoHost)
+			DeferCleanup(func() {
+				current := &infrastructurev1beta1.ByoHost{}
+				if getErr := k8sClientUncached.Get(ctx, client.ObjectKeyFromObject(byoHost), current); getErr == nil {
+					if current.Spec.ByoMachineRef != nil {
+						current.Spec.ByoMachineRef = nil
+						_ = k8sClientUncached.Update(ctx, current)
+					}
+					_ = k8sClientUncached.Delete(ctx, current)
+				}
+			})
+			node = builder.Node(defaultNamespace, byoHost.Name).Build()
+			Expect(clientFake.Create(ctx, node)).To(Succeed())
+			DeferCleanup(func() {
+				_ = clientFake.Delete(ctx, node)
+			})
+
+			oldUser := infrastructurev1beta1.HostUsernameWithRegistrationID(byoHost.Namespace, byoHost.Name, oldRegID)
+			newUser := infrastructurev1beta1.HostUsernameWithRegistrationID(byoHost.Namespace, byoHost.Name, newRegID)
+
+			oldHostAuth, err := testEnv.AddUser(envtest.User{
+				Name:   oldUser,
+				Groups: []string{infrastructurev1beta1.HostsGroup},
+			}, cfg)
+			Expect(err).NotTo(HaveOccurred())
+			oldHostClient, err := client.New(oldHostAuth.Config(), client.Options{Scheme: scheme.Scheme})
+			Expect(err).NotTo(HaveOccurred())
+
+			newHostAuth, err := testEnv.AddUser(envtest.User{
+				Name:   newUser,
+				Groups: []string{infrastructurev1beta1.HostsGroup},
+			}, cfg)
+			Expect(err).NotTo(HaveOccurred())
+			newHostClient, err := client.New(newHostAuth.Config(), client.Options{Scheme: scheme.Scheme})
+			Expect(err).NotTo(HaveOccurred())
+
+			// Attach the ByoHost via reconcile.
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			rbacKey := types.NamespacedName{
+				Namespace: byoMachine.Namespace,
+				Name:      "byoh-secret-reader-" + byoMachine.Name,
+			}
+			roleBinding := &rbacv1.RoleBinding{}
+			Expect(k8sClientUncached.Get(ctx, rbacKey, roleBinding)).To(Succeed())
+			Expect(roleBinding.Subjects).To(ConsistOf(rbacv1.Subject{
+				APIGroup: rbacv1.GroupName,
+				Kind:     rbacv1.UserKind,
+				Name:     oldUser,
+			}))
+			Expect(oldHostClient.Get(ctx, client.ObjectKeyFromObject(bootstrapSecret), &corev1.Secret{})).To(Succeed())
+			Expect(apierrors.IsForbidden(newHostClient.Get(ctx, client.ObjectKeyFromObject(bootstrapSecret), &corev1.Secret{}))).To(BeTrue())
+
+			// Wait for cache to see attachment, then rotate spec.registrationID.
+			WaitForObjectToBeUpdatedInCache(byoHost, func(object client.Object) bool {
+				ref := object.(*infrastructurev1beta1.ByoHost).Spec.ByoMachineRef
+				return ref != nil && ref.UID == byoMachine.UID
+			})
+			Expect(k8sClientUncached.Get(ctx, client.ObjectKeyFromObject(byoHost), byoHost)).To(Succeed())
+			byoHost.Spec.RegistrationID = newRegID
+			Expect(k8sClientUncached.Update(ctx, byoHost)).To(Succeed())
+			WaitForObjectToBeUpdatedInCache(byoHost, func(object client.Object) bool {
+				return object.(*infrastructurev1beta1.ByoHost).Spec.RegistrationID == newRegID
+			})
+
+			// Reconcile ByoMachine again (as triggered by ByoHostToByoMachine watch).
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: byoMachineLookupKey})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(k8sClientUncached.Get(ctx, rbacKey, roleBinding)).To(Succeed())
+			Expect(roleBinding.Subjects).To(ConsistOf(rbacv1.Subject{
+				APIGroup: rbacv1.GroupName,
+				Kind:     rbacv1.UserKind,
+				Name:     newUser,
+			}))
+			// Old certificate username is immediately forbidden; new username succeeds.
+			Expect(apierrors.IsForbidden(oldHostClient.Get(ctx, client.ObjectKeyFromObject(bootstrapSecret), &corev1.Secret{}))).To(BeTrue())
+			Expect(newHostClient.Get(ctx, client.ObjectKeyFromObject(bootstrapSecret), &corev1.Secret{})).To(Succeed())
+		})
 	})
 })
 

@@ -29,8 +29,10 @@ import (
 	certv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apimachineryruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	restclient "k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
 	klog "k8s.io/klog/v2"
 	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
 	v1beta1patch "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"
@@ -472,12 +474,13 @@ var _ = Describe("Agent", func() {
 	Context("When the host agent is executed with --bootstrap-kubeconfig", func() {
 
 		var (
-			ns               *corev1.Namespace
-			ctx              context.Context
-			hostName         string
-			runner           *e2e.ByoHostRunner
-			byoHostContainer *container.CreateResponse
-			output           dockertypes.HijackedResponse
+			ns                    *corev1.Namespace
+			ctx                   context.Context
+			hostName              string
+			runner                *e2e.ByoHostRunner
+			byoHostContainer      *container.CreateResponse
+			output                dockertypes.HijackedResponse
+			bootstrapKubeConfFile string
 		)
 
 		// csrOfHost returns the CSR with which the agent registers the host in
@@ -504,7 +507,26 @@ var _ = Describe("Agent", func() {
 			hostName, err = os.Hostname()
 			Expect(err).NotTo(HaveOccurred())
 
-			runner = setupTestInfra(ctx, hostName, getKubeConfig().Name(), ns)
+			// Add the registration ID context extension to the bootstrap kubeconfig
+			// so the agent can generate an ID-suffixed initial CSR.
+			loadedCfg, err := clientcmd.LoadFromFile(getKubeConfig().Name())
+			Expect(err).NotTo(HaveOccurred())
+			curCtx := loadedCfg.Contexts[loadedCfg.CurrentContext]
+			Expect(curCtx).NotTo(BeNil())
+			if curCtx.Extensions == nil {
+				curCtx.Extensions = map[string]apimachineryruntime.Object{}
+			}
+			curCtx.Extensions[infrastructurev1beta1.BootstrapKubeconfigRegistrationExtension] = &apimachineryruntime.Unknown{
+				Raw:         []byte(`{"registrationID":"0123456789abcdef"}`),
+				ContentType: apimachineryruntime.ContentTypeJSON,
+			}
+			tmpBootstrapFile, err := os.CreateTemp("", "bootstrap-kubeconfig-regid-")
+			Expect(err).NotTo(HaveOccurred())
+			bootstrapKubeConfFile = tmpBootstrapFile.Name()
+			Expect(tmpBootstrapFile.Close()).To(Succeed())
+			Expect(clientcmd.WriteToFile(*loadedCfg, bootstrapKubeConfFile)).To(Succeed())
+
+			runner = setupTestInfra(ctx, hostName, bootstrapKubeConfFile, ns)
 			runner.CommandArgs["--bootstrap-kubeconfig"] = "/root/config"
 			byoHostContainer, err = runner.SetupByoDockerHost()
 			Expect(err).NotTo(HaveOccurred())
@@ -525,6 +547,7 @@ var _ = Describe("Agent", func() {
 
 		AfterEach(func() {
 			cleanup(runner.Context, byoHostContainer, ns, agentLogFile)
+			Expect(os.Remove(bootstrapKubeConfFile)).To(Succeed())
 		})
 
 		It("should enable the bootstrap kubeconfig flow if the ~/.byoh/config does not exist", func() {
@@ -749,6 +772,33 @@ var _ = Describe("Agent Unit Tests", func() {
 			Expect(err).Should(HaveOccurred())
 			Expect(err.Error()).Should(ContainSubstring("client config load failed"))
 		})
+		It("should fail closed if bootstrap kubeconfig is missing registration ID", func() {
+			testbootstrapKubeconfigNoRegID := []byte(`
+apiVersion: v1
+kind: Config
+clusters:
+- cluster:
+    certificate-authority-data: VGVzdA==
+    server: https://cluster-a.com
+  name: cluster-a
+contexts:
+- context:
+    cluster: cluster-a
+    namespace: ns-a
+    user: user-a
+  name: context-a
+current-context: context-a
+users:
+- name: user-a
+  user:
+    token: mytoken-a
+`)
+			_, err = bootstrapKubeConf.Write(testbootstrapKubeconfigNoRegID)
+			Expect(err).NotTo(HaveOccurred())
+			err = handleBootstrapFlow(klog.Background(), "default", "test-host")
+			Expect(err).Should(HaveOccurred())
+			Expect(err.Error()).Should(ContainSubstring("missing a valid registration ID"))
+		})
 		It("should return if hostName is not valid", func() {
 			testbootstrapKubeconfigValid := []byte(`
 apiVersion: v1
@@ -761,6 +811,10 @@ clusters:
 contexts:
 - context:
     cluster: cluster-a
+    extensions:
+    - extension:
+        registrationID: 0123456789abcdef
+      name: byoh.infrastructure.cluster.x-k8s.io/registration
     namespace: ns-a
     user: user-a
   name: context-a
@@ -861,6 +915,56 @@ users:
 			DeferCleanup(cancel)
 			err = startCertificateRenewal(ctx, klog.Background(), config, "default", "my-host")
 			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("should start renewal when the certificate in the store has a valid registration ID", func() {
+			store, err := registration.NewCertificateStore(klog.Background())
+			Expect(err).NotTo(HaveOccurred())
+			certPEM, keyPEM, err := builder.ClientCertificate(
+				infrastructurev1beta1.HostUsernameWithRegistrationID("default", "my-host", "0123456789abcdef"),
+				[]string{infrastructurev1beta1.HostsGroup},
+				time.Now().Add(-time.Hour),
+				time.Now().Add(24*time.Hour),
+			)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = store.Update(certPEM, keyPEM)
+			Expect(err).NotTo(HaveOccurred())
+
+			config := &restclient.Config{
+				Host: "https://cluster-a.example",
+				TLSClientConfig: restclient.TLSClientConfig{
+					CertFile: store.CurrentPath(),
+					KeyFile:  store.CurrentPath(),
+				},
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			DeferCleanup(cancel)
+			err = startCertificateRenewal(ctx, klog.Background(), config, "default", "my-host")
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("should return an error when the certificate in the store has an invalid registration ID", func() {
+			store, err := registration.NewCertificateStore(klog.Background())
+			Expect(err).NotTo(HaveOccurred())
+			certPEM, keyPEM, err := builder.ClientCertificate(
+				infrastructurev1beta1.HostUsername("default", "my-host")+":BAD",
+				[]string{infrastructurev1beta1.HostsGroup},
+				time.Now().Add(-time.Hour),
+				time.Now().Add(24*time.Hour),
+			)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = store.Update(certPEM, keyPEM)
+			Expect(err).NotTo(HaveOccurred())
+
+			config := &restclient.Config{
+				Host: "https://cluster-a.example",
+				TLSClientConfig: restclient.TLSClientConfig{
+					CertFile: store.CurrentPath(),
+					KeyFile:  store.CurrentPath(),
+				},
+			}
+			err = startCertificateRenewal(context.Background(), klog.Background(), config, "default", "my-host")
+			Expect(err).To(HaveOccurred())
 		})
 	})
 })

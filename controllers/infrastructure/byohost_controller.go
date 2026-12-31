@@ -46,11 +46,11 @@ func byoHostEditorRoleRef() rbacv1.RoleRef {
 }
 
 // byoHostEditorSubjects returns the Subjects for a host's editor RoleBinding.
-func byoHostEditorSubjects(namespace, hostName string) []rbacv1.Subject {
+func byoHostEditorSubjects(namespace, hostName, registrationID string) []rbacv1.Subject {
 	return []rbacv1.Subject{{
 		APIGroup: rbacv1.GroupName,
 		Kind:     rbacv1.UserKind,
-		Name:     infrastructurev1beta1.HostUsername(namespace, hostName),
+		Name:     infrastructurev1beta1.HostUsernameWithRegistrationID(namespace, hostName, registrationID),
 	}}
 }
 
@@ -109,11 +109,20 @@ func (r *ByoHostReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 
+	desiredSubjects := byoHostEditorSubjects(byoHost.Namespace, byoHost.Name, byoHost.Spec.RegistrationID)
+
 	if metav1.IsControlledBy(roleBinding, byoHost) {
+		if roleBinding.RoleRef != byoHostEditorRoleRef() || slices.Equal(roleBinding.Subjects, desiredSubjects) {
+			return ctrl.Result{}, nil
+		}
+		roleBinding.Subjects = desiredSubjects
+		if err := r.Update(ctx, roleBinding); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, nil
 	}
 
-	if roleBinding.RoleRef != byoHostEditorRoleRef() || !slices.Equal(roleBinding.Subjects, byoHostEditorSubjects(byoHost.Namespace, byoHost.Name)) {
+	if roleBinding.RoleRef != byoHostEditorRoleRef() || !slices.Equal(roleBinding.Subjects, desiredSubjects) {
 		logger.Info("Skipping adoption of RoleBinding with unexpected roleRef or subjects", "roleBinding", rbKey)
 		return ctrl.Result{}, nil
 	}

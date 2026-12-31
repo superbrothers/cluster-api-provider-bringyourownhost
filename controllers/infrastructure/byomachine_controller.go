@@ -639,7 +639,7 @@ func (r *ByoMachineReconciler) reconcileHostSecretRBAC(ctx context.Context, mach
 		roleBinding.Subjects = []rbacv1.Subject{{
 			APIGroup: rbacv1.GroupName,
 			Kind:     rbacv1.UserKind,
-			Name:     infrav1.HostUsername(host.Namespace, host.Name),
+			Name:     infrav1.HostUsernameWithRegistrationID(host.Namespace, host.Name, host.Spec.RegistrationID),
 		}}
 		return nil
 	}); err != nil {

@@ -258,15 +258,16 @@ func newHostEvent(namespace, hostName string) *eventsv1.Event {
 	}
 }
 
-func registerHostViaByoAdmission(testCtx context.Context, k8sClient client.Client, namespace, hostName string) {
+func registerHostViaByoAdmission(testCtx context.Context, k8sClient client.Client, namespace, hostName string) string {
 	GinkgoHelper()
 
 	const (
 		tokenID         = "mt0001"
 		tokenSecretName = "bootstrap-token-" + tokenID
 		bootstrapUser   = "system:bootstrap:" + tokenID
+		registrationID  = "0123456789abcdef"
 	)
-	hostUser := "byoh:host:" + namespace + ":" + hostName
+	hostUser := infrastructurev1beta1.HostUsernameWithRegistrationID(namespace, hostName, registrationID)
 	csrName := "byoh-csr-" + namespace + "." + hostName + "-" + util.RandomString(randomSuffixLen)
 	bootstrapGroups := []string{"system:bootstrappers", infrastructurev1beta1.BootstrapTokenExtraGroups, "system:authenticated"}
 
@@ -275,8 +276,9 @@ func registerHostViaByoAdmission(testCtx context.Context, k8sClient client.Clien
 			Name:      tokenSecretName,
 			Namespace: metav1.NamespaceSystem,
 			Annotations: map[string]string{
-				infrastructurev1beta1.BootstrapTokenHostNamespaceAnnotation: namespace,
-				infrastructurev1beta1.BootstrapTokenHostNameAnnotation:      hostName,
+				infrastructurev1beta1.BootstrapTokenHostNamespaceAnnotation:  namespace,
+				infrastructurev1beta1.BootstrapTokenHostNameAnnotation:       hostName,
+				infrastructurev1beta1.BootstrapTokenRegistrationIDAnnotation: registrationID,
 			},
 		},
 		Type: "bootstrap.kubernetes.io/token",
@@ -318,6 +320,7 @@ func registerHostViaByoAdmission(testCtx context.Context, k8sClient client.Clien
 	updatedCSR, err := clientSetFake.CertificatesV1().CertificateSigningRequests().Get(testCtx, csr.Name, metav1.GetOptions{})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(updatedCSR.Status.Conditions).To(ContainElement(HaveField("Type", certv1.CertificateApproved)))
+	return hostUser
 }
 
 func assertCrossTenantHostAccessForbidden(
@@ -394,10 +397,9 @@ var _ = Describe("Multitenancy guardrails", func() {
 
 		It("forbids a tenant-a host from accessing tenant-b ByoHosts, ByoHost/status, Secrets, and Events", func() {
 			const hostAName = "host1"
-			hostAUser := "byoh:host:" + tenantANamespace + ":" + hostAName
 			hostGroups := []string{infrastructurev1beta1.HostsGroup, "system:authenticated"}
 
-			registerHostViaByoAdmission(testCtx, k8sClientUncached, tenantANamespace, hostAName)
+			hostAUser := registerHostViaByoAdmission(testCtx, k8sClientUncached, tenantANamespace, hostAName)
 
 			tenantBHost := &infrastructurev1beta1.ByoHost{
 				ObjectMeta: metav1.ObjectMeta{Name: "host-b", Namespace: tenantBNamespace},

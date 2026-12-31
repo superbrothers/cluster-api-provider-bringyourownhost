@@ -22,11 +22,12 @@ import (
 
 // Kinds and API versions of the objects that the builders build
 const (
-	kindByoMachine   = "ByoMachine"
-	kindMachine      = "Machine"
-	kindByoCluster   = "ByoCluster"
-	kindCluster      = "Cluster"
-	corev1APIVersion = "v1"
+	kindByoMachine              = "ByoMachine"
+	kindMachine                 = "Machine"
+	kindByoCluster              = "ByoCluster"
+	kindCluster                 = "Cluster"
+	corev1APIVersion            = "v1"
+	defaultCSRExpirationSeconds = 90 * 24 * 60 * 60
 )
 
 // ByoMachineBuilder holds the variables and objects required to build an infrastructurev1beta1.ByoMachine
@@ -435,31 +436,39 @@ func (n *NamespaceBuilder) Build() *corev1.Namespace {
 
 // CertificateSigningRequestBuilder hold the variables and objects required to build a certv1.CertificateSigningRequest
 type CertificateSigningRequestBuilder struct {
-	name        string
-	cn          string
-	orgs        []string
-	privKeySize int
-	signerName  string
-	usages      []certv1.KeyUsage
-	dnsNames    []string
-	ipAddresses []net.IP
-	emails      []string
-	uris        []*url.URL
-	extraNames  []pkix.AttributeTypeAndValue
-	username    string
-	groups      []string
+	name              string
+	cn                string
+	orgs              []string
+	privKeySize       int
+	signerName        string
+	usages            []certv1.KeyUsage
+	dnsNames          []string
+	ipAddresses       []net.IP
+	emails            []string
+	uris              []*url.URL
+	extraNames        []pkix.AttributeTypeAndValue
+	username          string
+	groups            []string
+	expirationSeconds *int32
 }
 
 // CertificateSigningRequest returns a CertificateSigningRequestBuilder with the given name, cn, org and privKeySize
 func CertificateSigningRequest(name, cn, org string, privKeySize int) *CertificateSigningRequestBuilder {
 	return &CertificateSigningRequestBuilder{
-		name:        name,
-		cn:          cn,
-		orgs:        []string{org},
-		privKeySize: privKeySize,
-		signerName:  certv1.KubeAPIServerClientSignerName,
-		usages:      []certv1.KeyUsage{certv1.UsageClientAuth},
+		name:              name,
+		cn:                cn,
+		orgs:              []string{org},
+		privKeySize:       privKeySize,
+		signerName:        certv1.KubeAPIServerClientSignerName,
+		usages:            []certv1.KeyUsage{certv1.UsageClientAuth},
+		expirationSeconds: ptr.To[int32](defaultCSRExpirationSeconds),
 	}
+}
+
+// WithExpirationSeconds sets the expirationSeconds of the CSR
+func (csrb *CertificateSigningRequestBuilder) WithExpirationSeconds(seconds *int32) *CertificateSigningRequestBuilder {
+	csrb.expirationSeconds = seconds
+	return csrb
 }
 
 // WithOrganizations sets the organizations of the subject
@@ -551,11 +560,12 @@ func (csrb *CertificateSigningRequestBuilder) Build() (*certv1.CertificateSignin
 			Annotations: map[string]string{},
 		},
 		Spec: certv1.CertificateSigningRequestSpec{
-			Request:    pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrData}),
-			SignerName: csrb.signerName,
-			Usages:     csrb.usages,
-			Username:   csrb.username,
-			Groups:     csrb.groups,
+			Request:           pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrData}),
+			SignerName:        csrb.signerName,
+			Usages:            csrb.usages,
+			Username:          csrb.username,
+			Groups:            csrb.groups,
+			ExpirationSeconds: csrb.expirationSeconds,
 		},
 	}
 	return csr, nil

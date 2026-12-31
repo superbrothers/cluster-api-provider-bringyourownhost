@@ -25,3 +25,8 @@ spec:
       object.spec.usages.all(u, u in ['client auth', 'digital signature', 'key encipherment'])
     message: "BYOH requesters may only create CSRs with client auth usages"
     reason: Forbidden
+  - expression: >-
+      has(object.spec.expirationSeconds) &&
+      object.spec.expirationSeconds > 0
+    message: "BYOH requesters may only create CSRs with a positive expirationSeconds"
+    reason: Forbidden
