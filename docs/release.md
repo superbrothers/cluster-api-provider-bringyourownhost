@@ -24,7 +24,7 @@ We follow semantic versioning for the releases, see https://semver.org.
 ---
 ### Steps
 
-1. If a new major or minor version is being released, open a PR that adds its release series to `metadata.yaml`, mapped to the Cluster API contract that the provider implements. This is not needed for a patch release. The provider implements the `v1beta1` contract. clusterctl v1.15 installs providers of the `v1beta1` contract along with a core provider of the `v1beta2` contract, until `v1beta1` reaches its end of life.
+1. If a new major or minor version is being released, open a PR that adds its release series to `metadata.yaml`, mapped to the Cluster API contract that the provider implements. In the same PR, change the version of `byoh` in `test/e2e/config/provider.yaml` to `vX.Y.99` of the new series, which the end-to-end tests use for the code under test. This is not needed for a patch release. The provider implements the `v1beta1` contract. clusterctl v1.15 installs providers of the `v1beta1` contract along with a core provider of the `v1beta2` contract, until `v1beta1` reaches its end of life.
 
 2. Tag the commit to release, and push the tag.
    - For a minor release (or a patch release when `main` contains only patch-eligible commits):
@@ -82,7 +82,9 @@ We follow semantic versioning for the releases, see https://semver.org.
    clusterctl init --infrastructure byoh:v0.6.0
    ```
 
-8. Update the documentation, if applicable.
+8. Open a PR that sets `BYOH_VERSION_UPGRADE_FROM` in `test/e2e/config/provider.yaml` to the release, also after a patch release of the latest series. The end-to-end test of the upgrade starts from this version, and also runs its agents with the manager under test. The version is not updated automatically, so that a new release does not change the result of the tests.
+
+9. Update the documentation, if applicable.
 
 ### Pre-releases
 

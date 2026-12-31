@@ -82,7 +82,7 @@ var _ = Describe("When moving a BYOH cluster to self-hosted", func() {
 		allInitialHosts := append(append([]string(nil), cpHostNames...), workerHostNames...)
 
 		Byf("Creating %d control-plane and %d worker BYO hosts running byoh-hostagent under systemd", cpCount, workerCount)
-		hosts.StartWithSystemd(ctx, namespace.Name, initialPool)
+		hosts.StartWithSystemd(ctx, bootstrapClusterProxy, namespace.Name, initialPool)
 
 		By("Creating the initial workload cluster from the kind bootstrap management cluster")
 		clusterctl.ApplyClusterTemplateAndWait(ctx, clusterctl.ApplyClusterTemplateAndWaitInput{

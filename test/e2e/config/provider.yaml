@@ -65,7 +65,10 @@ providers:
   - name: byoh
     type: InfrastructureProvider
     versions:
-      - name: v0.5.0
+      # The version under test, which has to be later than any release. Update
+      # the minor version together with metadata.yaml. The suite also adds
+      # BYOH_VERSION_UPGRADE_FROM with the same files.
+      - name: v0.7.99
         # Use manifest from source files
         value: ../../../config/default
         type: kustomize
@@ -91,6 +94,10 @@ variables:
   # and to. Cluster API v1.15.1 supports workload clusters up to v1.38.
   KUBERNETES_VERSION_UPGRADE_FROM: "v1.37.2"
   KUBERNETES_VERSION_UPGRADE_TO: "v1.38.0"
+  # The release of BYOH that the provider upgrade spec upgrades from: the latest
+  # patch of the previous minor version, as only one minor version of skew
+  # between the manager and the agents is supported.
+  BYOH_VERSION_UPGRADE_FROM: "v0.6.1"
   DOCKER_SERVICE_DOMAIN: "cluster.local"
   IP_FAMILY: "IPv4"
   DOCKER_SERVICE_CIDRS: "10.128.0.0/12"
@@ -116,3 +123,4 @@ intervals:
   node-drain/wait-deployment-available: ["3m", "10s"]
   node-drain/wait-control-plane: ["15m", "10s"]
   self-hosted/wait-controllers: ["5m", "10s"]
+  provider-upgrade/wait-agent-upgrade: ["5m", "5s"]

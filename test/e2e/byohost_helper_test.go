@@ -46,6 +46,11 @@ type byoHost struct {
 // control plane hosts share.
 type byoHosts struct {
 	dockerClient *client.Client
+	// kindClusterName and agentBinary are the kind cluster that the hosts
+	// started with systemd register with, and the path to the binary of the
+	// agent on them. They are the ones of the suite unless a spec changes them.
+	kindClusterName string
+	agentBinary     string
 	// hostContainers is the names of the containers. They are recorded before
 	// the containers are created, so that the cleanup also removes the
 	// containers that a failure leaves halfway.
@@ -68,7 +73,7 @@ type byoHosts struct {
 func newByoHosts(ctx context.Context) *byoHosts {
 	dockerClient, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	Expect(err).NotTo(HaveOccurred())
-	h := &byoHosts{dockerClient: dockerClient}
+	h := &byoHosts{dockerClient: dockerClient, kindClusterName: clusterConName, agentBinary: pathToHostAgentBinary}
 	// The cleanup has to run even if the context of the spec is canceled.
 	cleanupCtx := context.WithoutCancel(ctx)
 	DeferCleanup(func() { h.cleanup(cleanupCtx) })
