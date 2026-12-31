@@ -74,42 +74,4 @@ The agent writes/removes certain files on the local file system during kubeadm i
 
 `uninstall.sh` in the working directory of the agent (`/var/lib/byoh-hostagent/` with the deb package) - The uninstall script of the Kubernetes components that the agent has installed, which the agent keeps from the installation until it resets the host.
 
-The above directories contain files that are used for functioning of cluster (created as part of kubeadm init/join). The agent **does not** perform any OS level changes on the host.
-
-BYOH agent also performs below operations to start/stop/check-status of certain processes.
-
-```shell
-systemctl is-active
-```
-
-```shell
-systemd-resolved
-```
-
-```shell
-systemctl status firewalld
-```
-
-```shell
-systemctl is-active firewalld
-```
-
-```shell
-uname (provides details about the current machine and its operating system)
-```
-
-```shell
-systemctl status kubelet
-```
-
-```shell
-systemctl stop kubelet
-```
-
-```shell
-systemctl daemon-reload
-```
-
-```shell
-systemctl restart kubelet
-```
+Unless it runs with `--skip-installation`, the agent also runs the script that installs the Kubernetes components, which changes the OS of the host: it adds packages, turns off swap, and sets kernel modules and parameters. The agent runs the uninstall script when it resets the host. See [Installer](installer.md) for what the scripts change and what they restore.

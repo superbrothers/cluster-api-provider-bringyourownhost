@@ -78,7 +78,7 @@ The default installer installs the Kubernetes version of the `Machine` from `pkg
 | [Self-Hosted Management Cluster](docs/self_hosted.md) | Moving a cluster with `clusterctl move`, re-registering agents, and safe node adoption |
 | [BYOH Agent](docs/byoh_agent.md) | Agent responsibilities, flags, filesystem paths, and systemd service |
 | [ClusterClass and Managed Topologies](docs/cluster_class.md) | Defining reusable cluster topologies with `ClusterClass` |
-| [Installer](docs/installer.md) | Default `K8sInstallerConfig` behavior, mirror options, and implementing a custom installer |
+| [Installer](docs/installer.md) | Supported OSes, what the installer changes on a host, and mirror options |
 | [Troubleshooting Guide](docs/troubleshooting_guide.md) | Common issues and resolutions |
 | [Local Development](docs/local_dev.md) | Running end-to-end tests locally with kind and Docker hosts |
 | [Release](docs/release.md) | Building, verifying, and publishing releases |
@@ -89,7 +89,7 @@ The default installer installs the Kubernetes version of the `Machine` from `pkg
 - **BYO Host (`ByoHost`)**: A Linux host provisioned outside of Cluster API and registered in a management cluster namespace.
 - **BYOH Capacity Pool**: The set of free `ByoHost` resources in a namespace available to `ByoMachine`s in the same namespace.
 - **Kubernetes Node**: A Kubernetes Node running on a Host (1-to-1 relationship: each host runs zero or one node).
-- **Kubernetes Host Components**: Uncontainerized host components required to bootstrap a node (`containerd`, `runc`, `kubelet`, `kubeadm`, `kubectl`, `crictl`), managed by the default `K8sInstallerConfig` controller or a custom installer.
+- **Kubernetes Host Components**: Uncontainerized host components required to bootstrap a node (`containerd`, `runc`, `kubelet`, `kubeadm`, `kubectl`, `crictl`), managed by the default installer, or by the administrator of the host with `--skip-installation`.
 
 ## Project Status
 

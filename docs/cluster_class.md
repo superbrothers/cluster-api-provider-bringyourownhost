@@ -156,11 +156,7 @@ The following variables are optional:
 
 The ByoMachineTemplates of the ClusterClass select the hosts by the label `role`: `role=control-plane` for the control plane, and `role=worker` for the workers. After the hosts register, label their `ByoHost` resources as an administrator with `kubectl label byohost <name> role=control-plane` or `kubectl label byohost <name> role=worker`.
 
-Also set feature flag for ClusterClass:
-
-**Feature gate name:** `ClusterTopology`
-
-**Variable name to enable/disable the feature gate**: `CLUSTER_TOPOLOGY`
+ClusterClass needs the feature gate `ClusterTopology` of Cluster API, which v1.15 enables by default. Do not set the clusterctl variable `CLUSTER_TOPOLOGY` to `false` when you install Cluster API.
 
 After setting the variables use below command to create a yaml file to create a cluster with managed topology
 ```shell

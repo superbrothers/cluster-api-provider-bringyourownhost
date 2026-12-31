@@ -8,6 +8,7 @@ The same procedure also applies when moving a workload cluster from one manageme
 
 - A running BYOH workload cluster whose control plane and worker nodes are `Ready` (with a CNI installed) and whose `kubeconfig` is available locally (for example `byoh-cluster.kubeconfig`).
 - `clusterctl` configured with the BYOH provider repository override in `~/.config/cluster-api/clusterctl.yaml` (see [Initialize the management cluster](getting_started.md#initialize-the-management-cluster-and-install-the-bringyourownhost-provider)).
+- The same release of BYOH on both management clusters and on all the hosts. [Upgrade](upgrading.md) the source management cluster and its agents first: each host registers with the target management cluster again, and a manager registers hosts only with the agents that support its registration. For example, a `v0.7.0` manager does not register a host with a `v0.6` agent.
 - Network connectivity from every host running `byoh-hostagent` to the target management cluster's API server endpoint (`CONTROL_PLANE_ENDPOINT_IP:CONTROL_PLANE_ENDPOINT_PORT`).
 - `kubectl` access to both the source management cluster and the target cluster.
 
@@ -39,7 +40,7 @@ Install the Cluster API core, bootstrap, control plane, and BYOH infrastructure 
 clusterctl init --infrastructure byoh --kubeconfig ./byoh-cluster.kubeconfig
 ```
 
-Wait until the provider deployments (including `byoh-controller-manager` in `byoh-system`) are available before moving objects. If you use `ClusterClass` managed topologies or manual CSR approval on the source cluster, pass the same variables (`CLUSTER_TOPOLOGY=true`, `MANUAL_CSR_APPROVAL=enable`) when initializing the target cluster.
+Wait until the provider deployments (including `byoh-controller-manager` in `byoh-system`) are available before moving objects. If you set variables for the providers on the source cluster, such as `MANUAL_CSR_APPROVAL=enable`, set the same ones when initializing the target cluster.
 
 ## Step 2: Move the cluster objects with `clusterctl move`
 
@@ -60,8 +61,8 @@ Because each host authenticates to its management cluster with a client certific
 1. Read the API server URL and CA data of the target management cluster:
 
    ```shell
-   APISERVER=$(kubectl --kubeconfig ./byoh-cluster.kubeconfig config view -ojsonpath='{.clusters[0].cluster.server}')
-   CA_CERT=$(kubectl --kubeconfig ./byoh-cluster.kubeconfig config view --flatten -ojsonpath='{.clusters[0].cluster.certificate-authority-data}')
+   APISERVER=$(kubectl --kubeconfig ./byoh-cluster.kubeconfig config view --minify -ojsonpath='{.clusters[0].cluster.server}')
+   CA_CERT=$(kubectl --kubeconfig ./byoh-cluster.kubeconfig config view --minify --flatten -ojsonpath='{.clusters[0].cluster.certificate-authority-data}')
    ```
 
 2. Create a `BootstrapKubeconfig` on the target cluster for each host, in the same namespace where the `ByoHost` was moved:
