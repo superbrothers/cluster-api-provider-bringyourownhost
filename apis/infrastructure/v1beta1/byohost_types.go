@@ -126,7 +126,8 @@ type HostInfo struct {
 	Architecture string `json:"architecture,omitempty"`
 }
 
-// AgentInfo is what the host agent reports about itself every time it starts.
+// AgentInfo is what the host agent reports about itself on startup and when
+// its client certificate is renewed.
 type AgentInfo struct {
 	// Version is the version of the host agent. The version is embedded in the
 	// build, so a reported AgentInfo always has it; a build without a release
@@ -134,6 +135,17 @@ type AgentInfo struct {
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	Version string `json:"version"`
+
+	// RegistrationID is the registration ID extracted from the host agent's
+	// current client certificate CommonName, for observability. It is empty
+	// when the agent is using a legacy certificate without a registration ID.
+	// +optional
+	RegistrationID string `json:"registrationID,omitempty"`
+
+	// CertificateNotAfter is the expiration time (NotAfter) of the host agent's
+	// current client certificate, for observability.
+	// +optional
+	CertificateNotAfter *metav1.Time `json:"certificateNotAfter,omitempty"`
 }
 
 // ByoHostStatus defines the observed state of ByoHost. The host agent writes
@@ -167,6 +179,8 @@ type ByoHostStatus struct {
 //+kubebuilder:printcolumn:name="Arch",type="string",JSONPath=`.status.hostInfo.architecture`
 //+kubebuilder:printcolumn:name="AgentVersion",type="string",JSONPath=`.status.agentInfo.version`
 //+kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+//+kubebuilder:printcolumn:name="RegistrationID",type="string",priority=1,JSONPath=`.spec.registrationID`
+//+kubebuilder:printcolumn:name="CertNotAfter",type="string",priority=1,JSONPath=`.status.agentInfo.certificateNotAfter`
 
 // ByoHost is the Schema for the byohosts API
 type ByoHost struct {

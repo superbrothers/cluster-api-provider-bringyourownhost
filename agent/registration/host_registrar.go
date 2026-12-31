@@ -15,6 +15,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/agent/version"
 	infrastructurev1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	klog "k8s.io/klog/v2"
 	v1beta1patch "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"
@@ -35,6 +36,7 @@ type HostInfo struct {
 type HostRegistrar struct {
 	K8sClient   client.Client
 	ByoHostInfo HostInfo
+	CertInfo    *CertificateInfo
 }
 
 // Register is called on agent startup.
@@ -71,11 +73,23 @@ func (hr *HostRegistrar) UpdateHost(ctx context.Context, byoHost *infrastructure
 		return err
 	}
 
-	byoHost.Status.AgentInfo = &infrastructurev1beta1.AgentInfo{
-		Version: version.AgentVersion(),
-	}
+	byoHost.Status.AgentInfo = buildAgentInfo(hr.CertInfo)
 
 	return helper.Patch(ctx, byoHost)
+}
+
+func buildAgentInfo(certInfo *CertificateInfo) *infrastructurev1beta1.AgentInfo {
+	agentInfo := &infrastructurev1beta1.AgentInfo{
+		Version: version.AgentVersion(),
+	}
+	if certInfo != nil {
+		agentInfo.RegistrationID = certInfo.RegistrationID
+		if !certInfo.NotAfter.IsZero() {
+			notAfter := metav1.NewTime(certInfo.NotAfter.UTC())
+			agentInfo.CertificateNotAfter = &notAfter
+		}
+	}
+	return agentInfo
 }
 
 // discoverDefaultNetworkInterface returns the name of the network interface
