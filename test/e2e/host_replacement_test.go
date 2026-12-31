@@ -179,7 +179,9 @@ func waitForHostResetAndMachineDeleted(ctx context.Context, byoHostKey, machineK
 
 		byoHost := &infrastructurev1beta1.ByoHost{}
 		g.Expect(mgmtClient.Get(ctx, byoHostKey, byoHost)).To(Succeed())
-		g.Expect(byoHost.Spec).To(Equal(infrastructurev1beta1.ByoHostSpec{}))
+		// Only the registration ID stays, as the host is still registered.
+		g.Expect(byoHost.Spec.RegistrationID).NotTo(BeEmpty())
+		g.Expect(byoHost.Spec).To(Equal(infrastructurev1beta1.ByoHostSpec{RegistrationID: byoHost.Spec.RegistrationID}))
 		g.Expect(byoHost.Status.LastReset).NotTo(BeNil())
 		g.Expect(byoHost.Status.LastReset.ByoMachineUID).To(Equal(oldByoMachineUID))
 	}, intervals...).Should(Succeed())
