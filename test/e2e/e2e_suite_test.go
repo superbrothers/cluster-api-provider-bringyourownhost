@@ -405,14 +405,20 @@ func generateBootstrapKubeconfig(ctx context.Context, clusterProxy framework.Clu
 		Name:      bootstrapKubeconfigCRD.Name,
 		Namespace: bootstrapKubeconfigCRD.Namespace,
 	}
-	createdBootstrapKubeconfig := &infraproviderv1.BootstrapKubeconfig{}
-	Eventually(func() *string {
-		err := clusterProxy.GetClient().Get(ctx, bootstrapKubeconfigLookupKey, createdBootstrapKubeconfig)
-		if err != nil {
-			return nil
-		}
-		return createdBootstrapKubeconfig.Status.BootstrapKubeconfigData
-	}).ShouldNot(BeNil())
+	return waitForBootstrapKubeconfig(ctx, clusterProxy, bootstrapKubeconfigLookupKey)
+}
 
-	return *createdBootstrapKubeconfig.Status.BootstrapKubeconfigData
+// waitForBootstrapKubeconfig waits until the BootstrapKubeconfig refers to the
+// Secret with the bootstrap kubeconfig, and returns the bootstrap kubeconfig.
+func waitForBootstrapKubeconfig(ctx context.Context, clusterProxy framework.ClusterProxy, key types.NamespacedName) string {
+	bootstrapKubeconfig := &infraproviderv1.BootstrapKubeconfig{}
+	Eventually(func(g Gomega) {
+		g.Expect(clusterProxy.GetClient().Get(ctx, key, bootstrapKubeconfig)).To(Succeed())
+		g.Expect(bootstrapKubeconfig.Status.BootstrapKubeconfigSecret).NotTo(BeNil())
+	}, "2m", "1s").Should(Succeed(), "BootstrapKubeconfig %s did not get status.bootstrapKubeconfigSecret", key)
+
+	secret := &corev1.Secret{}
+	secretKey := types.NamespacedName{Namespace: key.Namespace, Name: bootstrapKubeconfig.Status.BootstrapKubeconfigSecret.Name}
+	Expect(clusterProxy.GetClient().Get(ctx, secretKey, secret)).To(Succeed())
+	return string(secret.Data[infraproviderv1.BootstrapKubeconfigSecretKey])
 }

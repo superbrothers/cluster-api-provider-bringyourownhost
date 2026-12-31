@@ -6,6 +6,7 @@ package controllers
 import (
 	"context"
 	b64 "encoding/base64"
+	"fmt"
 	"time"
 
 	infrastructurev1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
@@ -15,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	clientcmdlatest "k8s.io/client-go/tools/clientcmd/api/latest"
 	bootstraputil "k8s.io/cluster-bootstrap/token/util"
 	v1beta1patch "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"
@@ -75,9 +77,9 @@ func (r *BootstrapKubeconfigReconciler) Reconcile(ctx context.Context, req ctrl.
 		}
 	}
 
-	// There already is bootstrap-kubeconfig data associated with this object
-	// Do not create secrets again
-	if bootstrapKubeconfig.Status.BootstrapKubeconfigData != nil {
+	// The bootstrap kubeconfig of this object has already been created. Do not
+	// create another token.
+	if bootstrapKubeconfig.Status.BootstrapKubeconfigSecret != nil {
 		return ctrl.Result{}, nil
 	}
 
@@ -85,43 +87,33 @@ func (r *BootstrapKubeconfigReconciler) Reconcile(ctx context.Context, req ctrl.
 }
 
 func (r *BootstrapKubeconfigReconciler) createBootstrapKubeconfig(ctx context.Context, bootstrapKubeconfig *infrastructurev1beta1.BootstrapKubeconfig) (ctrl.Result, error) {
-	tokenStr, err := bootstraputil.GenerateBootstrapToken()
+	kubeconfig, err := r.getOrCreateBootstrapKubeconfigSecret(ctx, bootstrapKubeconfig)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	registrationID, err := bootstraptoken.GenerateRegistrationID()
+	authInfo := kubeconfig.AuthInfos[infrastructurev1beta1.DefaultAuth]
+	if authInfo == nil {
+		return ctrl.Result{}, fmt.Errorf("the bootstrap kubeconfig of BootstrapKubeconfig %s/%s has no user %s", bootstrapKubeconfig.Namespace, bootstrapKubeconfig.Name, infrastructurev1beta1.DefaultAuth)
+	}
+	tokenID, _, err := bootstraptoken.GetTokenIDSecretFromBootstrapToken(authInfo.Token)
+	if err != nil {
+		// The error of the function has the token.
+		return ctrl.Result{}, fmt.Errorf("the token in the bootstrap kubeconfig of BootstrapKubeconfig %s/%s is invalid", bootstrapKubeconfig.Namespace, bootstrapKubeconfig.Name)
+	}
+	registrationID, err := bootstraptoken.RegistrationIDFromKubeconfig(kubeconfig)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
 	// The token is bound to the host of the BootstrapKubeconfig, in its
 	// namespace, and to the generated registration ID.
-	bootstrapKubeconfigSecret, err := bootstraptoken.GenerateSecretFromBootstrapToken(tokenStr, ttl, bootstrapKubeconfig.Namespace, bootstrapKubeconfig.Spec.HostName, registrationID)
+	tokenSecret, err := bootstraptoken.GenerateSecretFromBootstrapToken(authInfo.Token, ttl, bootstrapKubeconfig.Namespace, bootstrapKubeconfig.Spec.HostName, registrationID)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-
-	// create secret
-	err = r.Client.Create(ctx, bootstrapKubeconfigSecret)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	bootstrapKubeconfigData, err := bootstraptoken.GenerateBootstrapKubeconfigFromBootstrapToken(tokenStr, bootstrapKubeconfig, registrationID)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	caData := bootstrapKubeconfigData.Clusters[infrastructurev1beta1.DefaultClusterName].CertificateAuthorityData
-	decodedCAData, err := b64.StdEncoding.DecodeString(string(caData))
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	bootstrapKubeconfigData.Clusters[infrastructurev1beta1.DefaultClusterName].CertificateAuthorityData = decodedCAData
-	runtimeEncodedBootstrapKubeConfig, err := runtime.Encode(clientcmdlatest.Codec, bootstrapKubeconfigData)
-	if err != nil {
+	// An earlier reconcile may have created it and failed to patch the status.
+	if err = r.Client.Create(ctx, tokenSecret); err != nil && !apierrors.IsAlreadyExists(err) {
 		return ctrl.Result{}, err
 	}
 
@@ -129,28 +121,86 @@ func (r *BootstrapKubeconfigReconciler) createBootstrapKubeconfig(ctx context.Co
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-
-	bootstrapKubeconfigDataStr := string(runtimeEncodedBootstrapKubeConfig)
-	bootstrapKubeconfig.Status.BootstrapKubeconfigData = &bootstrapKubeconfigDataStr
+	bootstrapKubeconfig.Status.BootstrapKubeconfigSecret = &infrastructurev1beta1.SecretReference{Name: bootstrapKubeconfig.Name}
+	bootstrapKubeconfig.Status.TokenID = tokenID
 
 	return ctrl.Result{}, helper.Patch(ctx, bootstrapKubeconfig)
 }
 
-func (r *BootstrapKubeconfigReconciler) reconcileDelete(ctx context.Context, bootstrapKubeconfig *infrastructurev1beta1.BootstrapKubeconfig) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
+// getOrCreateBootstrapKubeconfigSecret creates the Secret with a bootstrap
+// kubeconfig that has a new token and a new registration ID, and returns the
+// bootstrap kubeconfig. The Secret has the name of the BootstrapKubeconfig, so
+// that a reconcile after a failure uses the same token again.
+func (r *BootstrapKubeconfigReconciler) getOrCreateBootstrapKubeconfigSecret(ctx context.Context, bootstrapKubeconfig *infrastructurev1beta1.BootstrapKubeconfig) (*clientcmdapi.Config, error) {
+	existing := &corev1.Secret{}
+	err := r.Client.Get(ctx, client.ObjectKeyFromObject(bootstrapKubeconfig), existing)
+	if err == nil {
+		// Do not use a Secret that this BootstrapKubeconfig does not own.
+		if !metav1.IsControlledBy(existing, bootstrapKubeconfig) {
+			return nil, fmt.Errorf("secret %s/%s already exists and is not controlled by BootstrapKubeconfig %s", existing.Namespace, existing.Name, bootstrapKubeconfig.Name)
+		}
+		return clientcmd.Load(existing.Data[infrastructurev1beta1.BootstrapKubeconfigSecretKey])
+	}
+	if !apierrors.IsNotFound(err) {
+		return nil, err
+	}
 
+	tokenStr, err := bootstraputil.GenerateBootstrapToken()
+	if err != nil {
+		return nil, err
+	}
+	registrationID, err := bootstraptoken.GenerateRegistrationID()
+	if err != nil {
+		return nil, err
+	}
+	kubeconfig, err := bootstraptoken.GenerateBootstrapKubeconfigFromBootstrapToken(tokenStr, bootstrapKubeconfig, registrationID)
+	if err != nil {
+		return nil, err
+	}
+
+	caData := kubeconfig.Clusters[infrastructurev1beta1.DefaultClusterName].CertificateAuthorityData
+	decodedCAData, err := b64.StdEncoding.DecodeString(string(caData))
+	if err != nil {
+		return nil, err
+	}
+	kubeconfig.Clusters[infrastructurev1beta1.DefaultClusterName].CertificateAuthorityData = decodedCAData
+
+	encodedKubeconfig, err := runtime.Encode(clientcmdlatest.Codec, kubeconfig)
+	if err != nil {
+		return nil, err
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      bootstrapKubeconfig.Name,
+			Namespace: bootstrapKubeconfig.Namespace,
+		},
+		Data: map[string][]byte{
+			infrastructurev1beta1.BootstrapKubeconfigSecretKey: encodedKubeconfig,
+		},
+	}
+	if err := controllerutil.SetControllerReference(bootstrapKubeconfig, secret, r.Client.Scheme()); err != nil {
+		return nil, err
+	}
+	if err := r.Client.Create(ctx, secret); err != nil {
+		return nil, err
+	}
+	return kubeconfig, nil
+}
+
+func (r *BootstrapKubeconfigReconciler) reconcileDelete(ctx context.Context, bootstrapKubeconfig *infrastructurev1beta1.BootstrapKubeconfig) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(bootstrapKubeconfig, infrastructurev1beta1.BootstrapKubeconfigFinalizer) {
 		return ctrl.Result{}, nil
 	}
 
-	if bootstrapKubeconfig.Status.BootstrapKubeconfigData != nil {
-		secretName, err := bootstrapTokenSecretName(*bootstrapKubeconfig.Status.BootstrapKubeconfigData)
-		if err != nil {
-			logger.Error(err, "Failed to parse bootstrap token from status.bootstrapKubeconfigData; skipping Secret deletion")
-		} else if secretName != "" {
-			if deleteErr := r.deleteOwnedBootstrapTokenSecret(ctx, bootstrapKubeconfig, secretName); deleteErr != nil {
-				return ctrl.Result{}, deleteErr
-			}
+	// Do not leave the Secret to the garbage collector, as a BootstrapKubeconfig
+	// that is created again with the same name could then find the old one.
+	if err := r.deleteOwnedBootstrapKubeconfigSecret(ctx, bootstrapKubeconfig); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if tokenID := bootstrapKubeconfig.Status.TokenID; tokenID != "" {
+		if err := r.deleteOwnedBootstrapTokenSecret(ctx, bootstrapKubeconfig, bootstraputil.BootstrapTokenSecretName(tokenID)); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 
@@ -160,6 +210,17 @@ func (r *BootstrapKubeconfigReconciler) reconcileDelete(ctx context.Context, boo
 	}
 	controllerutil.RemoveFinalizer(bootstrapKubeconfig, infrastructurev1beta1.BootstrapKubeconfigFinalizer)
 	return ctrl.Result{}, helper.Patch(ctx, bootstrapKubeconfig)
+}
+
+func (r *BootstrapKubeconfigReconciler) deleteOwnedBootstrapKubeconfigSecret(ctx context.Context, bootstrapKubeconfig *infrastructurev1beta1.BootstrapKubeconfig) error {
+	secret := &corev1.Secret{}
+	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(bootstrapKubeconfig), secret); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(secret, bootstrapKubeconfig) {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Client.Delete(ctx, secret, client.Preconditions{UID: &secret.UID}))
 }
 
 func (r *BootstrapKubeconfigReconciler) deleteOwnedBootstrapTokenSecret(ctx context.Context, bootstrapKubeconfig *infrastructurev1beta1.BootstrapKubeconfig, secretName string) error {
@@ -187,25 +248,6 @@ func (r *BootstrapKubeconfigReconciler) deleteOwnedBootstrapTokenSecret(ctx cont
 		return deleteErr
 	}
 	return nil
-}
-
-func bootstrapTokenSecretName(kubeconfigData string) (string, error) {
-	if kubeconfigData == "" {
-		return "", nil
-	}
-	cfg, err := clientcmd.Load([]byte(kubeconfigData))
-	if err != nil {
-		return "", err
-	}
-	authInfo, ok := cfg.AuthInfos[infrastructurev1beta1.DefaultAuth]
-	if !ok || authInfo == nil || authInfo.Token == "" {
-		return "", nil
-	}
-	tokenID, _, err := bootstraptoken.GetTokenIDSecretFromBootstrapToken(authInfo.Token)
-	if err != nil {
-		return "", err
-	}
-	return bootstraputil.BootstrapTokenSecretName(tokenID), nil
 }
 
 // SetupWithManager sets up the controller with the Manager.

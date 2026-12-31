@@ -43,6 +43,10 @@ const (
 	// in its initial CSR common name.
 	BootstrapTokenRegistrationIDAnnotation = "byoh.infrastructure.cluster.x-k8s.io/registration-id" //nolint:gosec // An annotation key, not a credential.
 
+	// BootstrapKubeconfigSecretKey is the key of the bootstrap kubeconfig in the
+	// Secret that the BootstrapKubeconfig controller creates.
+	BootstrapKubeconfigSecretKey = "value"
+
 	// BootstrapKubeconfigRegistrationExtension is the kubeconfig context
 	// extension name used to pass the registration ID to the host agent.
 	BootstrapKubeconfigRegistrationExtension = "byoh.infrastructure.cluster.x-k8s.io/registration"
@@ -80,10 +84,17 @@ type BootstrapKubeconfigSpec struct {
 
 // BootstrapKubeconfigStatus defines the observed state of BootstrapKubeconfig
 type BootstrapKubeconfigStatus struct {
-	// BootstrapKubeconfigData is an optional reference to a bootstrap kubeconfig info
-	// for starting the host registration process
+	// BootstrapKubeconfigSecret is the Secret with the bootstrap kubeconfig that
+	// the host registers with, in the key "value", in the namespace of the
+	// BootstrapKubeconfig.
 	// +optional
-	BootstrapKubeconfigData *string `json:"bootstrapKubeconfigData,omitempty"`
+	BootstrapKubeconfigSecret *SecretReference `json:"bootstrapKubeconfigSecret,omitempty"`
+
+	// TokenID is the ID of the bootstrap token in the bootstrap kubeconfig. The
+	// Secret of the token is bootstrap-token-<token ID> in the namespace
+	// kube-system. The ID is not a credential.
+	// +optional
+	TokenID string `json:"tokenID,omitempty"`
 }
 
 //+kubebuilder:object:root=true
