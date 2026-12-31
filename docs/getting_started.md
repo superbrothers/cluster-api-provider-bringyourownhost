@@ -346,7 +346,7 @@ Edit `/etc/default/byoh-hostagent`, and restart the agent:
 sudo systemctl restart byoh-hostagent
 ```
 
-`ByoHost` labels are managed by administrators (for example with `kubectl label byohost <name> role=worker`); the `--label` flag of the agent is deprecated and ignored.
+`ByoHost` labels are managed by administrators (for example with `kubectl label byohost <name> role=worker`).
 
 ### Upgrading the agent
 
@@ -363,6 +363,8 @@ When it prints `OK` for the package, install the package:
 ```shell
 sudo apt install ./byoh-hostagent_<version without v>_$(dpkg --print-architecture).deb
 ```
+
+If you have changed `/etc/default/byoh-hostagent` and the new package changes it too, apt asks which version to keep. Keep yours, which is the default. To upgrade without the question, for example from a script, add `-o Dpkg::Options::=--force-confold` to the command.
 
 The upgrade restarts the agent if it is running. Do not upgrade the agent while its host is being provisioned or deleted, that is, while the Machine of the host is being created or deleted: the restart stops the installation script or kubeadm that the agent is running.
 

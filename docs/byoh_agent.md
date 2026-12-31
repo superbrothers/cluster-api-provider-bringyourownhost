@@ -26,10 +26,6 @@ Path to a bootstrap token kubeconfig to enable the bootstrap flow. See [host reg
 ```
 Duration in seconds of the certificate that the agent requests for the host (default `7776000`, 90 days). The BYOH controller manager denies a duration longer than its `--max-host-cert-expiration` (90 days by default). See [certificate lifetime and renewal](host_registration.md#certificate-lifetime-and-renewal).
 ```
---label labelFlags       
-```
-Deprecated and ignored. `ByoHost` resources are created by `ByoAdmission` during registration, and labels are managed by administrators (for example with `kubectl label byohost <name> role=worker`).
-```
 --metricsbindaddress string
 ```
 metricsbindaddress is the TCP address that the controller should bind to for serving Prometheus metrics over HTTP without authentication. It can be set to `0` to disable the metrics serving (default `127.0.0.1:8080`). The default serves them only on the loopback of the host; to scrape them from elsewhere, set an address that the scraper can reach, such as `:8080`, and restrict who can connect to it.

@@ -20,13 +20,11 @@ var _ = Describe("Help flag for host agent", func() {
 				"--bootstrap-kubeconfig string",
 				"--certExpiryDuration int",
 				"--kubeconfig string",
-				"--label labelFlags",
 				"--metricsbindaddress string",
 				"--namespace string",
 				"--skip-installation",
 				"--version",
 				"-v, --v",
-				"--feature-gates mapStringBool",
 			}
 		)
 

@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/go-logr/logr"
 	pflag "github.com/spf13/pflag"
@@ -19,7 +18,6 @@ import (
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/agent/version"
 	infrastructurev1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/common/bootstraptoken"
-	"github.com/superbrothers/cluster-api-provider-bringyourownhost/feature"
 	certv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -33,54 +31,6 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
-// labelFlags is a flag that holds a map of label key values.
-// One or more key value pairs can be passed using the same flag
-// The following example sets labelFlags with two items:
-//
-//	-label "key1=value1" -label "key2=value2"
-type labelFlags map[string]string
-
-// String implements flag.Value interface
-func (l *labelFlags) String() string {
-	var result []string
-	for key, value := range *l {
-		result = append(result, fmt.Sprintf("%s=%s", key, value))
-	}
-	return strings.Join(result, ",")
-}
-
-// Set implements flag.Value interface
-//
-//nolint:mnd
-func (l *labelFlags) Set(value string) error {
-	// account for comma-separated key-value pairs in a single invocation
-	if len(strings.Split(value, ",")) > 1 {
-		for _, s := range strings.Split(value, ",") {
-			if s == "" {
-				continue
-			}
-			parts := strings.SplitN(s, "=", 2)
-			if len(parts) < 2 {
-				return fmt.Errorf("invalid argument value. expect key=value, got %s", value)
-			}
-			k := strings.TrimSpace(parts[0])
-			v := strings.TrimSpace(parts[1])
-			(*l)[k] = v
-		}
-		return nil
-	} else {
-		// account for only one key-value pair in a single invocation
-		parts := strings.SplitN(value, "=", 2)
-		if len(parts) < 2 {
-			return fmt.Errorf("invalid argument value. expect key=value, got %s", value)
-		}
-		k := strings.TrimSpace(parts[0])
-		v := strings.TrimSpace(parts[1])
-		(*l)[k] = v
-		return nil
-	}
-}
-
 func setupflags() {
 	klog.InitFlags(nil)
 	// clear any discard loggers set by dependecies
@@ -88,7 +38,6 @@ func setupflags() {
 
 	flag.StringVar(&namespace, "namespace", "default", "Namespace in the management cluster where you would like to register this host")
 	flag.Int64Var(&certExpiryDuration, "certExpiryDuration", registration.ExpirationSeconds, "Duration (in seconds) for the expiration of the host certificates")
-	flag.Var(&labels, "label", "deprecated and ignored: ByoHost is created by ByoAdmission and labels are managed by administrators")
 	flag.StringVar(&metricsbindaddress, "metricsbindaddress", "127.0.0.1:8080", "metricsbindaddress is the TCP address that the controller should bind to for serving prometheus metrics over HTTP without authentication. It can be set to \"0\" to disable the metrics serving")
 	flag.BoolVar(&skipInstallation, "skip-installation", false, "If you want to skip installation of the kubernetes component binaries")
 	flag.BoolVar(&printVersion, "version", false, "Print the version of the agent")
@@ -101,7 +50,6 @@ func setupflags() {
 	for _, hiddenFlag := range hiddenFlags {
 		_ = pflag.CommandLine.MarkHidden(hiddenFlag)
 	}
-	feature.MutableGates.AddFlag(pflag.CommandLine)
 }
 
 func setupTemplateParser() *cloudinit.TemplateParser {
@@ -121,7 +69,6 @@ func setupTemplateParser() *cloudinit.TemplateParser {
 var (
 	namespace           string
 	scheme              *runtime.Scheme
-	labels              = make(labelFlags)
 	metricsbindaddress  string
 	skipInstallation    bool
 	printVersion        bool
@@ -168,9 +115,6 @@ func main() {
 	if renewalErr != nil {
 		logger.Error(renewalErr, "certificate renewal failed to initialize")
 		os.Exit(1)
-	}
-	if len(labels) > 0 {
-		logger.Info("the --label flag is deprecated and ignored; ByoHost is created by ByoAdmission and labels must be set by administrators")
 	}
 	k8sClient := getClient(logger, config)
 	registration.LocalHostRegistrar = &registration.HostRegistrar{

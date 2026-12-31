@@ -23,6 +23,7 @@ Upgrade in this order: the CRDs, the BYOH controller manager, and then the agent
 ### Before you upgrade
 
 - **`--certExpiryDuration` of the agents**: The manager denies a CSR for a certificate that is valid for longer than its `--max-host-cert-expiration`, 90 days by default. The default of the `v0.7.0` agent is also 90 days. If you set `--certExpiryDuration` to more than `7776000` (90 days), for example in `BYOH_HOSTAGENT_ARGS` of `/etc/default/byoh-hostagent`, remove or lower it before you upgrade the agent.
+- **Removed flags of the agents**: `v0.7.0` removes `--label` and `--feature-gates`, which had no effect in `v0.6`. The `v0.7.0` agent does not start with them, so remove them, for example from `BYOH_HOSTAGENT_ARGS` of `/etc/default/byoh-hostagent`, before you upgrade the agent.
 - **When the `v0.6` agents renew their certificates**: A `v0.6` agent requests 365 days unless `--certExpiryDuration` is set, so the `v0.7.0` manager denies its renewal. Upgrade each agent before it starts to renew its certificate, at 70% of the validity (about 255 days after the certificate was issued, for 365 days). If you cannot, set `--certExpiryDuration=7776000` on the `v0.6` agent, whose renewals the manager then approves. To see when the certificate of a host was issued and expires, run on the host:
 
   ```shell

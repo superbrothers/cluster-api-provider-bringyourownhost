@@ -128,7 +128,7 @@ systemctl enable --now "${UNIT}"
 wait_for journal_has "unknown flag: ${UNKNOWN_FLAG}" || fail "the flags did not reach the agent"
 wait_for restarted || fail "the agent did not restart"
 pass "the flags reached the agent as separate arguments, and the agent restarted"
-sed -i 's|^BYOH_HOSTAGENT_ARGS=.*|BYOH_HOSTAGENT_ARGS="--namespace=byoh-deb-test --label=role=worker"|' /etc/default/byoh-hostagent
+sed -i 's|^BYOH_HOSTAGENT_ARGS=.*|BYOH_HOSTAGENT_ARGS="--namespace=byoh-deb-test --skip-installation"|' /etc/default/byoh-hostagent
 systemctl restart "${UNIT}"
 wait_for journal_has "initiated bootstrap kubeconfig flow" || fail "the agent did not start the bootstrap flow"
 pass "the agent started the bootstrap flow with the bootstrap kubeconfig"
