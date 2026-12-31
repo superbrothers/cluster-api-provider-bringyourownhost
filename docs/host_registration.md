@@ -14,7 +14,7 @@ sequenceDiagram
     participant KCM as kube-controller-manager
     participant Agent as Agent on the host
     Admin->>API: Create a BootstrapKubeconfig for <hostname> in <namespace>
-    BYOH->>API: Create a bootstrap token bound to the host, and write a bootstrap kubeconfig to the status
+    BYOH->>API: Create a bootstrap token bound to the host, and write a bootstrap kubeconfig to a Secret
     Admin->>Agent: Copy the bootstrap kubeconfig to the host
     Agent->>API: Create a CSR byoh-csr-<namespace>.<hostname>-<random> with the bootstrap token
     BYOH->>API: Check the CSR and the bootstrap token, mark the token used, create the RoleBinding and ByoHost, and approve or deny the CSR
@@ -57,7 +57,7 @@ spec:
   # insecure-skip-tls-verify: false
 ```
 
-The BYOH controller manager creates a bootstrap token for the BootstrapKubeconfig only once, while its status is empty:
+The BYOH controller manager creates a bootstrap token for the BootstrapKubeconfig only once, while its status is empty, and sets its ID in `status.tokenID`:
 
 - The token is a Secret `bootstrap-token-<token ID>` of the type `bootstrap.kubernetes.io/token` in the namespace `kube-system`.
 - It expires 30 minutes after it is created, and it is not created again. When it has expired, create a new BootstrapKubeconfig.
@@ -65,10 +65,10 @@ The BYOH controller manager creates a bootstrap token for the BootstrapKubeconfi
 - It is bound to the host: the annotations `byoh.infrastructure.cluster.x-k8s.io/host-namespace` and `byoh.infrastructure.cluster.x-k8s.io/host-name` of the Secret have the namespace of the BootstrapKubeconfig and `spec.hostName`.
 - It is bound to a new [registration ID](#registration-id), which is in the annotation `byoh.infrastructure.cluster.x-k8s.io/registration-id` of the Secret.
 
-The controller writes a kubeconfig that authenticates with the token to `status.bootstrapKubeconfigData`. Its server and CA are the ones in the spec, and the extension `byoh.infrastructure.cluster.x-k8s.io/registration` of its context has the registration ID, so give the file to the agent as it is.
+The controller writes a kubeconfig that authenticates with the token to the key `value` of a Secret in the namespace of the BootstrapKubeconfig. The Secret has the name of the BootstrapKubeconfig, which `status.bootstrapKubeconfigSecret` also has, and is deleted with it. If a Secret with that name already exists, the controller does not overwrite it and logs an error. The server and CA are the ones in the spec, and the extension `byoh.infrastructure.cluster.x-k8s.io/registration` of its context has the registration ID, so give the file to the agent as it is.
 
 ```shell
-kubectl get bootstrapkubeconfig bootstrap-kubeconfig-host1 -n default -o=jsonpath='{.status.bootstrapKubeconfigData}' > bootstrap-kubeconfig-host1.conf
+kubectl get secret bootstrap-kubeconfig-host1 -n default -o=jsonpath='{.data.value}' | base64 -d > bootstrap-kubeconfig-host1.conf
 ```
 
 The token can get the certificate of this host only, and only once (see [3. The CSR is approved](#3-the-csr-is-approved)). Anyone who has the token can still get the certificate of this host before the host does, so copy the bootstrap kubeconfig only to the host that it is for, and start the agent right away.
@@ -248,9 +248,9 @@ When the certificate has expired, for example after the host was off for a long 
 ## Operating securely
 
 - Create a BootstrapKubeconfig for each host just before you start its agent, and copy its bootstrap kubeconfig only to that host. Remove the file from the host after the registration (`sudo rm /etc/byoh-hostagent/bootstrap-kubeconfig` with the package). The agent renews the certificate with the certificate itself, not with the bootstrap kubeconfig.
-- Let only the administrators create BootstrapKubeconfigs and read them. Whoever can create a BootstrapKubeconfig in a namespace can get the certificate of a host of any name in that namespace, including the name of a registered host, whose ByoHost the new host then takes over. This is how a host registers again.
+- Let only the administrators create BootstrapKubeconfigs and read the Secrets with the bootstrap kubeconfigs. Whoever can create a BootstrapKubeconfig in a namespace can get the certificate of a host of any name in that namespace, including the name of a registered host, whose ByoHost the new host then takes over. This is how a host registers again.
 - Keep `~/.byoh` on the host readable only by root. `~/.byoh/pki` has the private keys of the host.
-- Delete the BootstrapKubeconfigs that you no longer need, as their status keeps the token. Deleting a BootstrapKubeconfig also deletes its bootstrap token Secret in `kube-system` if it still exists, which revokes the token before it expires. ByoAdmission deletes a token once its host has registered with it, and a token that has not been used stays until it expires or its BootstrapKubeconfig is deleted. An expired token can no longer be used, and the token cleaner of kube-controller-manager deletes it if it is enabled (kubeadm enables it). You can also revoke a token directly by deleting its Secret. The token ID is the part of the token before the dot:
+- Delete the BootstrapKubeconfigs that you no longer need. This also deletes the Secret with the bootstrap kubeconfig, and the bootstrap token Secret in `kube-system` if it still exists, which revokes the token before it expires. ByoAdmission deletes a token once its host has registered with it, and a token that has not been used stays until it expires or its BootstrapKubeconfig is deleted. An expired token can no longer be used, and the token cleaner of kube-controller-manager deletes it if it is enabled (kubeadm enables it). You can also revoke a token directly by deleting its Secret. `status.tokenID` of the BootstrapKubeconfig has the token ID:
 
   ```shell
   kubectl -n kube-system delete secret bootstrap-token-<token ID>

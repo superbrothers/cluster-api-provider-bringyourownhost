@@ -137,11 +137,11 @@ EOF
 done
 ```
 
-Once the BootstrapKubeconfig CRs are created, fetch the bootstrap kubeconfig files from their Status field
+Once the BootstrapKubeconfig CRs are created, fetch the bootstrap kubeconfig files from the Secrets with the same names
 ```shell
 for i in {1..2}
 do
-kubectl get bootstrapkubeconfig bootstrap-kubeconfig-host$i -n default -o=jsonpath='{.status.bootstrapKubeconfigData}' > ~/bootstrap-kubeconfig-host$i.conf
+kubectl get secret bootstrap-kubeconfig-host$i -n default -o=jsonpath='{.data.value}' | base64 -d > ~/bootstrap-kubeconfig-host$i.conf
 done
 ```
 

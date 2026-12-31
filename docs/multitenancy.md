@@ -50,7 +50,7 @@ New CRD fields that reference objects in the same namespace must use dedicated r
 
 Any controller that creates a resource in a shared namespace (such as `kube-system`) on behalf of a namespaced resource must guarantee cleanup when the parent resource is deleted, for example by using a finalizer.
 
-- `BootstrapKubeconfigReconciler` creates a `bootstrap.kubernetes.io/token` `Secret` in `kube-system` and registers `BootstrapKubeconfigFinalizer` (`bootstrapkubeconfig.infrastructure.cluster.x-k8s.io`) so deleting a `BootstrapKubeconfig` deletes only its own token `Secret` in `kube-system` without affecting other tenants' tokens.
+- `BootstrapKubeconfigReconciler` creates a `bootstrap.kubernetes.io/token` `Secret` in `kube-system` and registers `BootstrapKubeconfigFinalizer` (`bootstrapkubeconfig.infrastructure.cluster.x-k8s.io`) so deleting a `BootstrapKubeconfig` deletes only its own token `Secret` in `kube-system` without affecting other tenants' tokens. The `Secret` with the bootstrap kubeconfig is in the namespace of the `BootstrapKubeconfig`, which owns it.
 - Cleanup must tolerate the target resource already being absent (for example, after `ByoAdmission` deletes a used token or the token cleaner removes an expired one) so parent deletion never stalls.
 
 ### 4. Do not cache `Secret`s in the controller manager or grant `secrets` `list`/`watch`

@@ -82,12 +82,12 @@ Because each host authenticates to its management cluster with a client certific
    done
    ```
 
-3. Fetch each host's bootstrap kubeconfig from `.status.bootstrapKubeconfigData`:
+3. Fetch each host's bootstrap kubeconfig from the Secret with the name of its `BootstrapKubeconfig`:
 
    ```shell
    for HOST in host1 host2; do
-     kubectl --kubeconfig ./byoh-cluster.kubeconfig get bootstrapkubeconfig "bootstrap-kubeconfig-${HOST}" -n default \
-       -o=jsonpath='{.status.bootstrapKubeconfigData}' > "bootstrap-kubeconfig-${HOST}.conf"
+     kubectl --kubeconfig ./byoh-cluster.kubeconfig get secret "bootstrap-kubeconfig-${HOST}" -n default \
+       -o=jsonpath='{.data.value}' | base64 -d > "bootstrap-kubeconfig-${HOST}.conf"
    done
    ```
 

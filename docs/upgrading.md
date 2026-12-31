@@ -29,7 +29,8 @@ Upgrade in this order: the CRDs, the BYOH controller manager, and then the agent
   sudo openssl x509 -noout -dates -in /root/.byoh/pki/byoh-client-current.pem
   ```
 
-- **New hosts**: The `v0.7.0` manager registers new hosts only with the `v0.7.0` agent and a BootstrapKubeconfig that the `v0.7.0` manager has processed. Do not register hosts during the upgrade, and create the BootstrapKubeconfigs that have not been used again after it.
+- **BootstrapKubeconfigs**: `v0.7.0` keeps the bootstrap kubeconfig in a Secret instead of `status.bootstrapKubeconfigData`, which is removed. Change the scripts that read it as in [Create a BootstrapKubeconfig](host_registration.md#1-create-a-bootstrapkubeconfig). Delete the existing BootstrapKubeconfigs before you upgrade, as the `v0.7.0` manager creates a new bootstrap token for each one that it finds. This does not affect the registered hosts.
+- **New hosts**: The `v0.7.0` manager registers new hosts only with the `v0.7.0` agent and a BootstrapKubeconfig that the `v0.7.0` manager has processed. Do not register hosts during the upgrade, and create the BootstrapKubeconfigs for new hosts after it.
 - **Manual CSR approval**: With `MANUAL_CSR_APPROVAL=enable`, you have to set the registration ID of each host when you approve its CSR. See [Approving CSRs manually](host_registration.md#approving-csrs-manually).
 
 ### 1. Upgrade the CRDs and the manager

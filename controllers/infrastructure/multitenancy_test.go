@@ -39,7 +39,6 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -230,16 +229,6 @@ func applyHostRBACManifests(ctx context.Context, c client.Client) {
 		Expect(ok).To(BeTrue())
 		createOrSkipClusterRBAC(ctx, c, crb)
 	}
-}
-
-func extractBootstrapTokenID(kubeconfigData string) string {
-	GinkgoHelper()
-
-	cfgData, err := clientcmd.Load([]byte(kubeconfigData))
-	Expect(err).NotTo(HaveOccurred())
-	tokenID, _, found := strings.Cut(cfgData.AuthInfos[infrastructurev1beta1.DefaultAuth].Token, ".")
-	Expect(found).To(BeTrue())
-	return tokenID
 }
 
 func newHostEvent(namespace, hostName string) *eventsv1.Event {
@@ -593,16 +582,16 @@ var _ = Describe("Multitenancy guardrails", func() {
 
 			Expect(k8sClientUncached.Get(testCtx, keyA, bkA)).To(Succeed())
 			Expect(k8sClientUncached.Get(testCtx, keyB, bkB)).To(Succeed())
-			Expect(bkA.Status.BootstrapKubeconfigData).NotTo(BeNil())
-			Expect(bkB.Status.BootstrapKubeconfigData).NotTo(BeNil())
+			Expect(bkA.Status.TokenID).NotTo(BeEmpty())
+			Expect(bkB.Status.TokenID).NotTo(BeEmpty())
 
 			tokenKeyA := types.NamespacedName{
 				Namespace: metav1.NamespaceSystem,
-				Name:      "bootstrap-token-" + extractBootstrapTokenID(*bkA.Status.BootstrapKubeconfigData),
+				Name:      "bootstrap-token-" + bkA.Status.TokenID,
 			}
 			tokenKeyB := types.NamespacedName{
 				Namespace: metav1.NamespaceSystem,
-				Name:      "bootstrap-token-" + extractBootstrapTokenID(*bkB.Status.BootstrapKubeconfigData),
+				Name:      "bootstrap-token-" + bkB.Status.TokenID,
 			}
 			Expect(k8sClientUncached.Get(testCtx, tokenKeyA, &corev1.Secret{})).To(Succeed())
 			Expect(k8sClientUncached.Get(testCtx, tokenKeyB, &corev1.Secret{})).To(Succeed())

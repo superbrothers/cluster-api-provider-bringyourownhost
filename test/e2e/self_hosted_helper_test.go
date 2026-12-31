@@ -217,15 +217,7 @@ func generateBootstrapKubeconfigForCluster(ctx context.Context, clusterProxy fra
 		Name:      bootstrapKubeconfigCRD.Name,
 		Namespace: bootstrapKubeconfigCRD.Namespace,
 	}
-	created := &infrastructurev1beta1.BootstrapKubeconfig{}
-	Eventually(func() *string {
-		if getErr := clusterProxy.GetClient().Get(ctx, lookupKey, created); getErr != nil {
-			return nil
-		}
-		return created.Status.BootstrapKubeconfigData
-	}, "2m", "1s").ShouldNot(BeNil(), "BootstrapKubeconfig %s did not populate status.bootstrapKubeconfigData", lookupKey)
-
-	return *created.Status.BootstrapKubeconfigData
+	return waitForBootstrapKubeconfig(ctx, clusterProxy, lookupKey)
 }
 
 // rewriteServerForKindNetwork rewrites the server URL in kubeconfigData to the
