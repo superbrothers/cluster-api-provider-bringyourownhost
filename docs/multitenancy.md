@@ -4,6 +4,13 @@ This document describes the multitenancy model of Cluster API Provider BYOH and 
 
 See [host registration and permissions](host_registration.md) for the full registration flow and identity permissions, and [host lifecycle](host_lifecycle.md) for how hosts are attached to machines and reset.
 
+## Deployment assumptions and threat model
+
+Cluster API Provider BYOH is designed for private, closed networks rather than direct internet exposure.
+
+- Host agents connect directly to the management cluster `kube-apiserver` without a dedicated API gateway or reverse proxy. Access control and auditing rely on standard Kubernetes mechanisms such as RBAC, `ValidatingAdmissionPolicy`, API Priority and Fairness (APF), and Audit Logging.
+- Write access in the management cluster to `ByoHost.spec`, referenced bootstrap/installation `Secret`s, or `K8sInstallerConfig` objects is equivalent to `root` access on the target host, because the host agent executes the bootstrap and installation instructions referenced by those objects as `root`. Restrict write permissions on those resources to trusted administrators and controllers.
+
 ## Tenant boundary
 
 A Kubernetes **namespace** is the tenant boundary in the management cluster.
@@ -13,6 +20,11 @@ A Kubernetes **namespace** is the tenant boundary in the management cluster.
 - While a `ByoHost` is attached to a `ByoMachine`, the host is granted `get` access only to that `ByoMachine`'s bootstrap and installation `Secret`s in the same namespace via a dedicated `Role` and `RoleBinding` (`byoh-secret-reader-<ByoMachine name>`).
 - `ValidatingAdmissionPolicy` `byoh-restrict-csr-creation` restricts `CertificateSigningRequest` creation by `byoh:hosts` and `system:bootstrappers:byoh` to the `kubernetes.io/kube-apiserver-client` signer and `client auth` usages.
 - Two tenants in different namespaces must not be able to read, modify, or interfere with each other's `ByoHost`s, `Secret`s, `Event`s, installer templates, or bootstrap tokens.
+
+### Operational boundaries and exceptions
+
+- **Host reuse pools (`status.lastReset`)**: Reset completion is reported by the host agent itself via `ByoHost.status.lastReset`. Because the management cluster cannot independently verify host state after reset, automatic host reuse is only appropriate among clusters of the same trust level. Separate namespaces should be used to isolate host reuse pools across different trust levels.
+- **Cluster-scoped CSR visibility**: `CertificateSigningRequest` is a cluster-scoped resource in Kubernetes, so RBAC cannot restrict read visibility to a single tenant namespace in a direct-to-`kube-apiserver` architecture. Cross-tenant CSR metadata visibility is an explicit exception to the namespace tenant boundary.
 
 ## Design invariants
 
