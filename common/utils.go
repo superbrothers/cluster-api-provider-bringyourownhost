@@ -13,26 +13,6 @@ import (
 	"github.com/pkg/errors"
 )
 
-// GzipData compresses the data bytes
-func GzipData(data []byte) ([]byte, error) {
-	var b bytes.Buffer
-	gz := gzip.NewWriter(&b)
-
-	if _, err := gz.Write(data); err != nil {
-		return nil, err
-	}
-
-	if err := gz.Flush(); err != nil {
-		return nil, err
-	}
-
-	if err := gz.Close(); err != nil {
-		return nil, err
-	}
-
-	return b.Bytes(), nil
-}
-
 // GunzipData un-compress the compressed data bytes
 func GunzipData(data []byte) ([]byte, error) {
 	var r io.Reader
