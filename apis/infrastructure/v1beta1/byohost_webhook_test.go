@@ -45,7 +45,7 @@ func deleteByoHost(byoHost *byohv1beta1.ByoHost) {
 	if current.Spec.ByoMachineRef != nil {
 		ph, err := v1beta1patch.NewHelper(current, k8sClient)
 		Expect(err).NotTo(HaveOccurred())
-		current.Spec = byohv1beta1.ByoHostSpec{}
+		current.Spec = byohv1beta1.ByoHostSpec{RegistrationID: current.Spec.RegistrationID}
 		Expect(ph.Patch(ctx, current)).To(Succeed())
 	}
 	Expect(k8sClient.Delete(ctx, current)).To(Succeed())
@@ -213,6 +213,28 @@ var _ = Describe("ByohostWebhook", func() {
 		It("should allow the request from an administrator", func() {
 			Expect(k8sClient.Create(ctx, byoHost)).Should(Succeed())
 		})
+
+		DescribeTable("should accept valid spec.registrationID values",
+			func(registrationID string) {
+				byoHost.Spec.RegistrationID = registrationID
+				Expect(k8sClient.Create(ctx, byoHost)).To(Succeed())
+			},
+			Entry("8 lowercase alphanumeric chars", "abcd1234"),
+			Entry("32 lowercase alphanumeric chars", "0123456789abcdef0123456789abcdef"),
+		)
+
+		DescribeTable("should reject invalid spec.registrationID values via CRD validation",
+			func(registrationID string) {
+				byoHost.Spec.RegistrationID = registrationID
+				err := k8sClient.Create(ctx, byoHost)
+				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+			},
+			Entry("too short (7 chars)", "abc1234"),
+			Entry("too long (33 chars)", "0123456789abcdef0123456789abcdef0"),
+			Entry("uppercase letters", "ABCD1234"),
+			Entry("contains colon", "abcd:1234"),
+			Entry("contains hyphen", "abcd-1234"),
+		)
 	})
 
 	Context("When ByoHost gets an update request", func() {
@@ -288,6 +310,72 @@ var _ = Describe("ByohostWebhook", func() {
 		It("should allow the request from an administrator", func() {
 			byoHost.Labels["role"] = "control-plane"
 			Expect(k8sClient.Update(ctx, byoHost)).Should(Succeed())
+		})
+
+		It("should reject a registration-ID-suffixed agent updating status of an unmigrated ByoHost", func() {
+			byoHost.Status.HostInfo.Architecture = "arm64"
+			err := RegisteredHost1K8sClient.Status().Update(ctx, byoHost)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("byoh:host:default:host1:abcd1234 cannot update the status of ByoHost default/host1"))
+		})
+
+		It("should enforce monotonic spec.registrationID and match host identity after migration and rotation", func() {
+			// Migrate unmigrated host by setting spec.registrationID.
+			byoHost.Spec.RegistrationID = "abcd1234"
+			Expect(k8sClient.Update(ctx, byoHost)).To(Succeed())
+
+			// Clearing spec.registrationID once set must be rejected.
+			cleared := byoHost.DeepCopy()
+			cleared.Spec.RegistrationID = ""
+			err := k8sClient.Update(ctx, cleared)
+			Expect(err).To(MatchError(denied("cannot clear spec.registrationID of ByoHost default/host1 once set")))
+
+			// Legacy username without registration ID must now be rejected.
+			legacyStatus := byoHost.DeepCopy()
+			legacyStatus.Status.HostInfo.Architecture = "arm64"
+			err = ValidUserK8sClient.Status().Update(ctx, legacyStatus)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("byoh:host:default:host1 cannot update the status of ByoHost default/host1"))
+
+			// Mismatched registration ID must be rejected.
+			mismatchedStatus := byoHost.DeepCopy()
+			mismatchedStatus.Status.HostInfo.Architecture = "arm64"
+			err = RegisteredHost1RotatedK8sClient.Status().Update(ctx, mismatchedStatus)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("byoh:host:default:host1:efgh5678 cannot update the status of ByoHost default/host1"))
+
+			// Matching registration ID is allowed to update status.
+			ph, err := v1beta1patch.NewHelper(byoHost, RegisteredHost1K8sClient)
+			Expect(err).NotTo(HaveOccurred())
+			byoHost.Status.HostInfo.Architecture = "arm64"
+			Expect(ph.Patch(ctx, byoHost)).To(Succeed())
+
+			// Agent still cannot modify spec.registrationID.
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "host1"}, byoHost)).To(Succeed())
+			agentSpecUpdate := byoHost.DeepCopy()
+			agentSpecUpdate.Spec.RegistrationID = "efgh5678"
+			err = RegisteredHost1K8sClient.Update(ctx, agentSpecUpdate)
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "%v", err)
+
+			// Rotating spec.registrationID to a new valid non-empty value is allowed.
+			byoHost.Spec.RegistrationID = "efgh5678"
+			Expect(k8sClient.Update(ctx, byoHost)).To(Succeed())
+
+			// Previous registration ID is now rejected, and new registration ID is accepted.
+			oldIDStatus := byoHost.DeepCopy()
+			oldIDStatus.Status.HostInfo.Architecture = "amd64"
+			err = RegisteredHost1K8sClient.Status().Update(ctx, oldIDStatus)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("byoh:host:default:host1:abcd1234 cannot update the status of ByoHost default/host1"))
+
+			ph, err = v1beta1patch.NewHelper(byoHost, RegisteredHost1RotatedK8sClient)
+			Expect(err).NotTo(HaveOccurred())
+			byoHost.Status.HostInfo.Architecture = "amd64"
+			Expect(ph.Patch(ctx, byoHost)).To(Succeed())
+
+			updated := &byohv1beta1.ByoHost{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "host1"}, updated)).To(Succeed())
+			Expect(updated.Status.HostInfo.Architecture).To(Equal("amd64"))
 		})
 	})
 })

@@ -109,6 +109,16 @@ spec:
                   required:
                     - name
                   type: object
+                registrationID:
+                  description: |-
+                    RegistrationID identifies the host's current registration. When set, the
+                    host agent authenticates as byoh:host:<namespace>:<name>:<registrationID>,
+                    and rotating RegistrationID to a new value revokes older host
+                    certificates. Once set, it cannot be cleared.
+                  maxLength: 32
+                  minLength: 8
+                  pattern: ^[a-z0-9]+$
+                  type: string
                 resetRequested:
                   description: |-
                     ResetRequested asks the host agent to reset the host, so that the host

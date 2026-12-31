@@ -46,6 +46,16 @@ type ByoHostSpec struct {
 	// ByoHost.
 	// +optional
 	InstallationSecret *SecretReference `json:"installationSecret,omitempty"`
+
+	// RegistrationID identifies the host's current registration. When set, the
+	// host agent authenticates as byoh:host:<namespace>:<name>:<registrationID>,
+	// and rotating RegistrationID to a new value revokes older host
+	// certificates. Once set, it cannot be cleared.
+	// +optional
+	// +kubebuilder:validation:MinLength=8
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]+$`
+	RegistrationID string `json:"registrationID,omitempty"`
 }
 
 // SecretReference refers to a Secret in the same namespace as the referencing object.
