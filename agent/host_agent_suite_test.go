@@ -179,7 +179,7 @@ func cleanup(ctx context.Context, byoHostContainer *container.CreateResponse, na
 	err := dockerClient.ContainerStop(ctx, byoHostContainer.ID, container.StopOptions{})
 	Expect(err).NotTo(HaveOccurred())
 
-	err = dockerClient.ContainerRemove(ctx, byoHostContainer.ID, container.RemoveOptions{})
+	err = dockerClient.ContainerRemove(ctx, byoHostContainer.ID, container.RemoveOptions{RemoveVolumes: true})
 	Expect(err).NotTo(HaveOccurred())
 
 	err = k8sClient.Delete(ctx, namespace)
