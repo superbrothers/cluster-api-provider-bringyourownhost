@@ -164,20 +164,25 @@ func main() {
 	// Handle restart flow or if the ~/.byoh/config already exists
 	config := getConfig(logger)
 	ctx := ctrl.SetupSignalHandler()
-	if renewalErr := startCertificateRenewal(ctx, logger, config, namespace, hostName); renewalErr != nil {
-		logger.Error(renewalErr, "certificate renewal failed to start")
+	startRenewal, certInfo, renewalErr := prepareCertificateRenewal(ctx, logger, config, namespace, hostName)
+	if renewalErr != nil {
+		logger.Error(renewalErr, "certificate renewal failed to initialize")
 		os.Exit(1)
 	}
 	if len(labels) > 0 {
 		logger.Info("the --label flag is deprecated and ignored; ByoHost is created by ByoAdmission and labels must be set by administrators")
 	}
 	k8sClient := getClient(logger, config)
-	registration.LocalHostRegistrar = &registration.HostRegistrar{K8sClient: k8sClient}
+	registration.LocalHostRegistrar = &registration.HostRegistrar{
+		K8sClient: k8sClient,
+		CertInfo:  certInfo,
+	}
 	err = registration.LocalHostRegistrar.Register(hostName, namespace)
 	if err != nil {
 		logger.Error(err, "error registering host %s registration in namespace %s", hostName, namespace)
 		return
 	}
+	startRenewal()
 
 	mgr, err := ctrl.NewManager(config, ctrl.Options{
 		Scheme: scheme,
@@ -245,50 +250,87 @@ func handleBootstrapFlow(logger logr.Logger, namespace, hostName string) error {
 	return nil
 }
 
-// startCertificateRenewal starts renewing the certificate of the host of the
-// namespace and the host name with the certificate itself, when the client
-// config authenticates with the certificate that the agent keeps in its store.
-// The client config reloads the certificate from the file, so the agent keeps
-// running with the renewed certificate.
-func startCertificateRenewal(ctx context.Context, logger logr.Logger, config *rest.Config, namespace, hostName string) error {
+// prepareCertificateRenewal validates the host's current certificate, extracts
+// its observability metadata for ByoHost.status.agentInfo, and prepares the
+// certificate renewal manager when the client config authenticates with the
+// certificate that the agent keeps in its store. The returned start function
+// starts both the certificate renewal manager and the live status reporter.
+func prepareCertificateRenewal(ctx context.Context, logger logr.Logger, config *rest.Config, namespace, hostName string) (func(), *registration.CertificateInfo, error) {
 	store, err := registration.NewCertificateStore(logger)
 	if err != nil {
-		return fmt.Errorf("failed to open the certificate store: %w", err)
+		return nil, nil, fmt.Errorf("failed to open the certificate store: %w", err)
 	}
 	if !registration.UsesCertificateStore(config, store) {
 		logger.Info("The kubeconfig does not use the certificate of the host that the agent keeps, so the agent does not renew it",
 			"kubeconfig", registration.GetBYOHConfigPath(), "certificate", store.CurrentPath())
-		return nil
+		certInfo, infoErr := registration.CertificateInfoFromRESTConfig(config, namespace, hostName)
+		if infoErr != nil {
+			logger.Info("Skipping certificate metadata reporting for non-store kubeconfig", "reason", infoErr.Error())
+			return func() {}, nil, nil
+		}
+		if certInfo.RegistrationID == "" {
+			logger.Info("Running with a legacy host certificate without a registration ID", "notAfter", certInfo.NotAfter)
+		}
+		return func() {}, certInfo, nil
 	}
 	current, err := store.Current()
 	if err != nil {
-		return fmt.Errorf("failed to load the certificate of the host: %w", err)
+		return nil, nil, fmt.Errorf("failed to load the certificate of the host: %w", err)
 	}
 	// The identity cannot change with a renewal: ByoAdmission approves only the
 	// CSR of a host for itself. Without this check, the agent would request a
 	// certificate of the new identity again and again.
-	registrationID, err := registration.ParseHostCertificateCommonName(current.Leaf.Subject.CommonName, namespace, hostName)
+	certInfo, err := registration.CertificateInfoFromTLS(current, namespace, hostName)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	if registrationID == "" {
+	renewalRegistrationID := certInfo.RegistrationID
+	if renewalRegistrationID == "" {
 		// Existing certificate uses the legacy CN without a registration ID.
 		// Generate a new registration ID for the renewal template; client-go's
 		// certificate.Manager detects the CN mismatch and immediately triggers
 		// a migration renewal CSR.
-		registrationID, err = bootstraptoken.GenerateRegistrationID()
+		renewalRegistrationID, err = bootstraptoken.GenerateRegistrationID()
 		if err != nil {
-			return fmt.Errorf("failed to generate registration ID for certificate migration: %w", err)
+			return nil, nil, fmt.Errorf("failed to generate registration ID for certificate migration: %w", err)
 		}
-		logger.Info("Legacy host certificate detected; triggering immediate migration renewal", "registrationID", registrationID)
+		logger.Info("Legacy host certificate detected; triggering immediate migration renewal",
+			"registrationID", renewalRegistrationID, "notAfter", certInfo.NotAfter)
 	}
-	manager, err := registration.NewCertificateManager(ctx, config, store, namespace, hostName, registrationID, certExpiryDuration)
+	reporter := registration.NewCertificateStatusReporter(namespace, hostName, newFreshClientFunc(config), logger)
+	notifyingStore := &registration.NotifyingCertificateStore{
+		Store:    store,
+		OnUpdate: reporter.Notify,
+	}
+	manager, err := registration.NewCertificateManager(ctx, config, notifyingStore, namespace, hostName, renewalRegistrationID, certExpiryDuration)
 	if err != nil {
-		return fmt.Errorf("failed to create the certificate manager: %w", err)
+		return nil, nil, fmt.Errorf("failed to create the certificate manager: %w", err)
 	}
-	manager.Start()
-	logger.Info("Started the renewal of the certificate of the host", "certificate", store.CurrentPath(), "notAfter", current.Leaf.NotAfter)
-	return nil
+	start := func() {
+		reporter.Start(ctx)
+		manager.Start()
+		logger.Info("Started the renewal of the certificate of the host", "certificate", store.CurrentPath(), "notAfter", certInfo.NotAfter)
+	}
+	return start, certInfo, nil
+}
+
+// newFreshClientFunc returns a factory that creates a fresh controller-runtime
+// client from a copy of config so that newly written client certificates on
+// disk are loaded immediately without waiting for transport cache refresh.
+func newFreshClientFunc(config *rest.Config) func() (client.Client, func(), error) {
+	return func() (client.Client, func(), error) {
+		copied := rest.CopyConfig(config)
+		httpClient, err := rest.HTTPClientFor(copied)
+		if err != nil {
+			return nil, nil, err
+		}
+		k8sClient, err := client.New(copied, client.Options{Scheme: scheme, HTTPClient: httpClient})
+		if err != nil {
+			httpClient.CloseIdleConnections()
+			return nil, nil, err
+		}
+		return k8sClient, httpClient.CloseIdleConnections, nil
+	}
 }
 
 func getConfig(logger logr.Logger) *rest.Config {

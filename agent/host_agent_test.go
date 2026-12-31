@@ -831,7 +831,7 @@ users:
 			Expect(err.Error()).Should(ContainSubstring("kubeconfig generation failed: hostname is not valid"))
 		})
 	})
-	Context("When startCertificateRenewal is called", func() {
+	Context("When prepareCertificateRenewal is called", func() {
 		var (
 			configDir          string
 			origConfigPath     string
@@ -862,8 +862,11 @@ users:
 					KeyData:  []byte("inline-key"),
 				},
 			}
-			err := startCertificateRenewal(context.Background(), klog.Background(), config, "default", "my-host")
+			startRenewal, certInfo, err := prepareCertificateRenewal(context.Background(), klog.Background(), config, "default", "my-host")
 			Expect(err).NotTo(HaveOccurred())
+			Expect(startRenewal).NotTo(BeNil())
+			Expect(certInfo).To(BeNil())
+			startRenewal()
 		})
 
 		It("should return an error when the certificate in the store is for another identity", func() {
@@ -886,7 +889,7 @@ users:
 					KeyFile:  store.CurrentPath(),
 				},
 			}
-			err = startCertificateRenewal(context.Background(), klog.Background(), config, "default", "my-host")
+			_, _, err = prepareCertificateRenewal(context.Background(), klog.Background(), config, "default", "my-host")
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring(`the certificate of the host is for "byoh:host:other-ns:my-host", not for "byoh:host:default:my-host"`))
 		})
@@ -913,8 +916,13 @@ users:
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			DeferCleanup(cancel)
-			err = startCertificateRenewal(ctx, klog.Background(), config, "default", "my-host")
+			startRenewal, certInfo, err := prepareCertificateRenewal(ctx, klog.Background(), config, "default", "my-host")
 			Expect(err).NotTo(HaveOccurred())
+			Expect(startRenewal).NotTo(BeNil())
+			Expect(certInfo).NotTo(BeNil())
+			Expect(certInfo.RegistrationID).To(BeEmpty())
+			Expect(certInfo.NotAfter).NotTo(BeZero())
+			startRenewal()
 		})
 
 		It("should start renewal when the certificate in the store has a valid registration ID", func() {
@@ -939,8 +947,13 @@ users:
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			DeferCleanup(cancel)
-			err = startCertificateRenewal(ctx, klog.Background(), config, "default", "my-host")
+			startRenewal, certInfo, err := prepareCertificateRenewal(ctx, klog.Background(), config, "default", "my-host")
 			Expect(err).NotTo(HaveOccurred())
+			Expect(startRenewal).NotTo(BeNil())
+			Expect(certInfo).NotTo(BeNil())
+			Expect(certInfo.RegistrationID).To(Equal("0123456789abcdef"))
+			Expect(certInfo.NotAfter).NotTo(BeZero())
+			startRenewal()
 		})
 
 		It("should return an error when the certificate in the store has an invalid registration ID", func() {
@@ -963,7 +976,7 @@ users:
 					KeyFile:  store.CurrentPath(),
 				},
 			}
-			err = startCertificateRenewal(context.Background(), klog.Background(), config, "default", "my-host")
+			_, _, err = prepareCertificateRenewal(context.Background(), klog.Background(), config, "default", "my-host")
 			Expect(err).To(HaveOccurred())
 		})
 	})

@@ -5,7 +5,10 @@ package registration_test
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"runtime"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -13,9 +16,11 @@ import (
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/agent/version"
 	infrastructurev1beta1 "github.com/superbrothers/cluster-api-provider-bringyourownhost/apis/infrastructure/v1beta1"
 	"github.com/superbrothers/cluster-api-provider-bringyourownhost/test/builder"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 )
 
 var _ = Describe("Host Registrar Tests", func() {
@@ -84,6 +89,66 @@ var _ = Describe("Host Registrar Tests", func() {
 			// The version comes from the commit in the build information of the
 			// binary, which a test binary may not have.
 			Expect(updated.Status.AgentInfo.Version).To(MatchRegexp(`^v0\.0\.0-([0-9a-f]{14}(-dirty)?|unknown)$`))
+		})
+
+		It("Should report registrationID and certificateNotAfter for an ID-suffixed certificate", func() {
+			notAfter := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
+			hr.CertInfo = &registration.CertificateInfo{
+				RegistrationID: "0123456789abcdef",
+				NotAfter:       notAfter,
+			}
+
+			Expect(hr.Register(byoHost.Name, byoHost.Namespace)).To(Succeed())
+
+			updated := &infrastructurev1beta1.ByoHost{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(byoHost), updated)).To(Succeed())
+			Expect(updated.Status.AgentInfo).NotTo(BeNil())
+			Expect(updated.Status.AgentInfo.RegistrationID).To(Equal("0123456789abcdef"))
+			Expect(updated.Status.AgentInfo.CertificateNotAfter).NotTo(BeNil())
+			Expect(updated.Status.AgentInfo.CertificateNotAfter.Time).To(BeTemporally("==", notAfter))
+		})
+
+		It("Should report empty registrationID and certificateNotAfter for a legacy certificate", func() {
+			notAfter := time.Now().UTC().Add(12 * time.Hour).Truncate(time.Second)
+			hr.CertInfo = &registration.CertificateInfo{
+				RegistrationID: "",
+				NotAfter:       notAfter,
+			}
+
+			Expect(hr.Register(byoHost.Name, byoHost.Namespace)).To(Succeed())
+
+			updated := &infrastructurev1beta1.ByoHost{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(byoHost), updated)).To(Succeed())
+			Expect(updated.Status.AgentInfo).NotTo(BeNil())
+			Expect(updated.Status.AgentInfo.RegistrationID).To(BeEmpty())
+			Expect(updated.Status.AgentInfo.CertificateNotAfter).NotTo(BeNil())
+			Expect(updated.Status.AgentInfo.CertificateNotAfter.Time).To(BeTemporally("==", notAfter))
+		})
+	})
+
+	Context("When inspecting ByoHost CRD printcolumns", func() {
+		It("Should expose RegistrationID and CertNotAfter as wide columns", func() {
+			data, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", "bases", "infrastructure.cluster.x-k8s.io_byohosts.yaml"))
+			Expect(err).NotTo(HaveOccurred())
+
+			crd := &apiextensionsv1.CustomResourceDefinition{}
+			Expect(yaml.Unmarshal(data, crd)).To(Succeed())
+			Expect(crd.Spec.Versions).NotTo(BeEmpty())
+
+			columns := map[string]apiextensionsv1.CustomResourceColumnDefinition{}
+			for _, col := range crd.Spec.Versions[0].AdditionalPrinterColumns {
+				columns[col.Name] = col
+			}
+
+			Expect(columns).To(HaveKey("RegistrationID"))
+			Expect(columns["RegistrationID"].JSONPath).To(Equal(".spec.registrationID"))
+			Expect(columns["RegistrationID"].Type).To(Equal("string"))
+			Expect(columns["RegistrationID"].Priority).To(Equal(int32(1)))
+
+			Expect(columns).To(HaveKey("CertNotAfter"))
+			Expect(columns["CertNotAfter"].JSONPath).To(Equal(".status.agentInfo.certificateNotAfter"))
+			Expect(columns["CertNotAfter"].Type).To(Equal("string"))
+			Expect(columns["CertNotAfter"].Priority).To(Equal(int32(1)))
 		})
 	})
 
