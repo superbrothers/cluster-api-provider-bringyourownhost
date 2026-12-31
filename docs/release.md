@@ -14,18 +14,34 @@ The draft is hidden until it is published, so the users and clusterctl get the r
 
 We follow semantic versioning for the releases, see https://semver.org.
 
+### Support and patch release policy
+
+- Only the **latest minor release series** is supported.
+- Regular bug fixes are included in the next minor release (or released as a patch upon request) and are not backported to older minor series.
+- **Exceptions**: Security fixes and critical bugs that break clusters are released as patch versions on the latest minor series without waiting for requests.
+- Release branches are not kept permanently. When a patch release is needed after `main` has moved on to the next minor version, cut a temporary `release-X.Y` branch from the previous release tag, cherry-pick the fix commits, and tag the patch release from that branch.
+
 ---
 ### Steps
 
 1. If a new major or minor version is being released, open a PR that adds its release series to `metadata.yaml`, mapped to the Cluster API contract that the provider implements. This is not needed for a patch release. The provider implements the `v1beta1` contract. clusterctl v1.15 installs providers of the `v1beta1` contract along with a core provider of the `v1beta2` contract, until `v1beta1` reaches its end of life.
 
-2. Tag the commit of `main` to release, and push the tag:
-   ```shell
-   git checkout main
-   git pull
-   git tag -a v0.6.0 -m v0.6.0
-   git push origin v0.6.0
-   ```
+2. Tag the commit to release, and push the tag.
+   - For a minor release (or a patch release when `main` contains only patch-eligible commits):
+     ```shell
+     git checkout main
+     git pull
+     git tag -a v0.6.0 -m v0.6.0
+     git push origin v0.6.0
+     ```
+   - For a patch release when `main` already includes changes for the next minor version, cut a release branch from the previous tag, cherry-pick the fixes, and tag from that branch:
+     ```shell
+     git fetch origin
+     git checkout -b release-0.6 v0.6.0
+     git cherry-pick <commit-sha>
+     git tag -a v0.6.1 -m v0.6.1
+     git push origin v0.6.1
+     ```
 
 3. Wait for the [Draft Release](https://github.com/superbrothers/cluster-api-provider-bringyourownhost/actions/workflows/draft-release.yaml) workflow to finish. If a job fails without a change of the code, re-run the failed jobs. If the fix needs a change of the code, delete the draft release and the tag, merge the fix and tag again. `gh release delete --cleanup-tag` deletes the release and the tag in the repository:
    ```shell
