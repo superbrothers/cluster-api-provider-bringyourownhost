@@ -350,7 +350,7 @@ sudo systemctl restart byoh-hostagent
 
 ### Upgrading the agent
 
-Install the package of the new release over the old one. Use the agent of the same release as the provider. Download the package and check it with `checksums.txt` of the release:
+Upgrade the provider before the agents, and read [Upgrading](upgrading.md) for the order and what each version needs. Install the package of the new release over the old one. Use the agent of the same release as the provider. Download the package and check it with `checksums.txt` of the release:
 
 ```shell
 curl -fLO https://github.com/superbrothers/cluster-api-provider-bringyourownhost/releases/download/<version>/byoh-hostagent_<version without v>_$(dpkg --print-architecture).deb

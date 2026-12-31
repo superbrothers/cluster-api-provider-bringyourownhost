@@ -15,7 +15,7 @@ Cluster API Provider BYOH is designed for private, closed networks rather than d
 
 A Kubernetes **namespace** is the tenant boundary in the management cluster.
 
-- Each host authenticates as `byoh:host:<namespace>:<hostname>` in the group `byoh:hosts`. `ByoAdmission` creates the host's `ByoHost` on initial registration and verifies that the `ByoHost` still exists before approving certificate renewal CSRs; the host itself can only read `ByoHost`s in `<namespace>`, update the status of its own `ByoHost`, and emit events in `<namespace>`.
+- Each host authenticates as `byoh:host:<namespace>:<hostname>:<registrationID>` in the group `byoh:hosts`. `ByoAdmission` creates the host's `ByoHost` on initial registration and verifies that the `ByoHost` still exists before approving certificate renewal CSRs; the host itself can only read `ByoHost`s in `<namespace>`, update the status of its own `ByoHost`, and emit events in `<namespace>`.
 - `ByoMachine` selects only `ByoHost`s in its own namespace and resolves its `spec.installerRef` only in its own namespace.
 - While a `ByoHost` is attached to a `ByoMachine`, the host is granted `get` access only to that `ByoMachine`'s bootstrap and installation `Secret`s in the same namespace via a dedicated `Role` and `RoleBinding` (`byoh-secret-reader-<ByoMachine name>`).
 - `ValidatingAdmissionPolicy` `byoh-restrict-csr-creation` restricts `CertificateSigningRequest` creation by `byoh:hosts` and `system:bootstrappers:byoh` to the `kubernetes.io/kube-apiserver-client` signer and `client auth` usages.
@@ -33,7 +33,7 @@ A Kubernetes **namespace** is the tenant boundary in the management cluster.
 `byoh:hosts` and `system:bootstrappers:byoh` must never be granted permissions on namespace-scoped resources via a `ClusterRoleBinding`.
 
 - The only `ClusterRoleBinding` allowed for these groups in `config/rbac/` is `byoh-csr-creator-clusterrole-binding` (`config/rbac/byoh_csr_creator_clusterrolebinding.yaml`), because `CertificateSigningRequest` is a cluster-scoped resource.
-- All namespace-scoped permissions for hosts (such as `byoh-byohost-editor-role` and `byoh-secret-reader-<ByoMachine name>`) must be bound per namespace with a `RoleBinding` targeting the specific host user `byoh:host:<namespace>:<hostname>`.
+- All namespace-scoped permissions for hosts (such as `byoh-byohost-editor-role` and `byoh-secret-reader-<ByoMachine name>`) must be bound per namespace with a `RoleBinding` targeting the specific host user `byoh:host:<namespace>:<hostname>:<registrationID>`.
 - The RBAC allowlist test in `controllers/infrastructure/multitenancy_test.go` enforces this invariant against `config/rbac/kustomization.yaml`.
 
 ### 2. Use namespace-free reference types for same-namespace CRD references
