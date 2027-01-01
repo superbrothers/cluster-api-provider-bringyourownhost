@@ -92,11 +92,7 @@ func parseFileOwner(ownerSpec string) (fileOwner, error) {
 	if ownerSpec == "" {
 		return fileOwner{}, nil
 	}
-	const (
-		base           = 10
-		bitSize        = 32
-		ownerFormatLen = 2
-	)
+	const ownerFormatLen = 2
 	parts := strings.Split(ownerSpec, ":")
 	if len(parts) != ownerFormatLen {
 		return fileOwner{}, fmt.Errorf("invalid owner format '%s'", ownerSpec)
@@ -107,17 +103,17 @@ func parseFileOwner(ownerSpec string) (fileOwner, error) {
 		return fileOwner{}, errors.Wrap(err, fmt.Sprintf("Error Lookup user %s", parts[0]))
 	}
 
-	uid, err := strconv.ParseUint(userInfo.Uid, base, bitSize)
+	uid, err := strconv.Atoi(userInfo.Uid)
 	if err != nil {
 		return fileOwner{}, errors.Wrap(err, fmt.Sprintf("Error convert uid %s", userInfo.Uid))
 	}
 
-	gid, err := strconv.ParseUint(userInfo.Gid, base, bitSize)
+	gid, err := strconv.Atoi(userInfo.Gid)
 	if err != nil {
 		return fileOwner{}, errors.Wrap(err, fmt.Sprintf("Error convert gid %s", userInfo.Gid))
 	}
 
-	return fileOwner{uid: int(uid), gid: int(gid), set: true}, nil
+	return fileOwner{uid: uid, gid: gid, set: true}, nil
 }
 
 func writeFileAtomically(filePath, content string, mode fs.FileMode, hasPerm bool, owner fileOwner) error {
