@@ -21,7 +21,7 @@ Run `[PR-Blocking]`, the spec that the pull requests run, which takes a few minu
 make test-e2e-pr-blocking
 ```
 
-Run the other specs only when a change needs them, as all of them take more than 20 minutes. `GINKGO_FOCUS` selects the specs by their names or labels, and `make test-e2e` without it runs all of them:
+Run the other specs only when a change needs them, as all of them take about 45 minutes. `GINKGO_FOCUS` selects the specs by their names or labels, and `make test-e2e` without it runs all of them:
 ```shell
 GINKGO_FOCUS="\[K8s-upgrade\]" make test-e2e
 ```

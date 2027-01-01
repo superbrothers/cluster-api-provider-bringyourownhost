@@ -1,8 +1,10 @@
-# Installer Implementation
-An installer controller is responsible to provide the installation and uninstallation scripts for k8s dependencies, prerequisites and components on each `BYOHost`.
-We provide a default installer ([K8sInstallerConfig](https://github.com/superbrothers/cluster-api-provider-bringyourownhost/blob/main/controllers/infrastructure/k8sinstallerconfig_controller.go#L58)) to install the supported upstream k8s.
+# Installer
 
-## Default installer
+The installer provides the scripts that install and uninstall containerd, runc and the Kubernetes packages on the hosts. A ByoMachineTemplate refers to a `K8sInstallerConfigTemplate` in `spec.template.spec.installerRef`, as the cluster templates do. For each ByoMachine, BYOH creates a `K8sInstallerConfig` from it, and writes the scripts to a Secret that the agent of the host reads.
+
+`K8sInstallerConfigTemplate` is the only kind that `installerRef` accepts. To install the components yourself, for example on an OS that the installer does not support, run the agent with `--skip-installation`, and do not set `installerRef` in the ByoMachineTemplate.
+
+## What the installer does
 K8sInstallerConfig selects the installer deterministically from `status.hostInfo.osID` and `status.hostInfo.osVersionID` (read from `ID` and `VERSION_ID` in `/etc/os-release`) and `status.hostInfo.architecture`. It installs Kubernetes on the following OSes, on amd64 and arm64:
 
 - Ubuntu 24.04 (`osID=ubuntu`, `osVersionID=24.04`)
@@ -40,39 +42,3 @@ The default version of containerd is an LTS release, and the default version of 
 The installer does not change the firewall of the hosts. Open the ports that Kubernetes and the CNI plugin use (https://kubernetes.io/docs/reference/networking/ports-and-protocols/).
 
 `hack/test-installer.sh <Ubuntu version>` tests the scripts on a host of Ubuntu in a privileged container, on the architecture of the machine that runs it. For each tested version of Kubernetes in the README in turn, the install script installs it, `kubeadm init` brings up a control plane, and `kubeadm reset` and the uninstall script remove it, leaving nothing that the install script added. The `installer` workflow runs it on amd64 and arm64 for the pull requests that change the installer, and every week.
-
-## Custom installer
-If someone wants to implement their own installer controller then they need to follow the following contract:
-
-## Data Types
-1. Must create a CustomResourceDefinition `InstallerConfigTemplate` for your `installerConfig` (eg. [K8sInstallerConfigTemplate](https://github.com/superbrothers/cluster-api-provider-bringyourownhost/blob/main/apis/infrastructure/v1beta1/k8sinstallerconfigtemplate_types.go))
-1. Must create a CustomResourceDefinition `InstallerConfig` (eg. [K8sInstallerConfig](https://github.com/superbrothers/cluster-api-provider-bringyourownhost/blob/main/apis/infrastructure/v1beta1/k8sinstallerconfig_types.go))
-1. Must be namespace-scoped
-1. Must have the standard Kubernetes `type metadata` and `object metadata`
-1. Must have a `status` field with the following:
-    1. Required fields:
-        1. `Ready` (boolean): indicates the installation secret has been generated and is ready
-        2. `installationSecret` (`SecretReference` with `name`): reference to the installation secret in the same namespace
-    2. Optional fields:
-        1. `failureReason` (string): indicates there is a fatal problem reconciling the installer configuration; meant to be suitable for programmatic interpretation
-        2. `failureMessage` (string): indicates there is a fatal problem reconciling the installer configuration; meant to be a more descriptive value than `failureReason`
-
-## Reconcile flow
-- If the resource does not have a `ByoMachine` owner, exit the reconciliation
-- If the Cluster to which this resource belongs cannot be found, exit the reconciliation
-- If `ByoMachine.status.condition.ByoHostReady` reason is not equal to `InstallationSecretNotAvailableReason`, exit the reconciliation
-- If `status.ready` is true, exit the reconciliation
-- Deterministically generate the name for the installation secret. It must differ from the name of the Machine, which the bootstrap data secret of the Machine has. The default installer uses `<name of the K8sInstallerConfig>-installation`.
-- Try to retrieve the Secret with the name from the previous step
-  - If it does not exist, generate installation/uninstallation data using `ByoMachine.status.hostInfo` details and create the Secret with the following data:
-    - _`install`_ (string): contains installation bash script
-    - _`uninstall`_ (string): contains uninstallation bash script
-  - The `byoh agent` runs the scripts with bash as they are.
-- Set `status.installationSecret` to the generated secret reference (`name`)
-- Set `status.ready = true`
-- Patch the resource to persist changes
-
-## Installer Template
-`ByoMachine` refers to an installer template `ByoMachineTemplate.spec.template.spec.installerRef`.
-So, `ByoMachine` controller will create the Installer CR using the `InstallerTemplate` for each `ByoMachine`.
-![Installer Flow Diagram](./diagrams/installer-flow.png)

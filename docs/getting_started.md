@@ -110,11 +110,11 @@ done
 
 
 ### Generating the Bootstrap Kubeconfig file
-Get the APIServer and Certificate Authority Data info
+Get the APIServer and Certificate Authority Data info of the management cluster, which must be the current context of kubectl
 
 ```shell
-APISERVER=$(kubectl config view -ojsonpath='{.clusters[0].cluster.server}')
-CA_CERT=$(kubectl config view --flatten -ojsonpath='{.clusters[0].cluster.certificate-authority-data}')
+APISERVER=$(kubectl config view --minify -ojsonpath='{.clusters[0].cluster.server}')
+CA_CERT=$(kubectl config view --minify --flatten -ojsonpath='{.clusters[0].cluster.certificate-authority-data}')
 ```
 
 Each host needs its own bootstrap kubeconfig, and it must be used within 30 minutes, as the bootstrap token in it expires then. The bootstrap token can get the certificate of one host only, once: the host of `hostName` (the hostname of the host) in the namespace of the BootstrapKubeconfig, which must be the namespace where the host registers. See [Host registration and permissions](host_registration.md) for how the hosts join the management cluster and what they can do there.

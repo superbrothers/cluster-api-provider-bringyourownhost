@@ -183,7 +183,7 @@ kubectl -n kube-system delete secret bootstrap-token-<token ID>
 
 ### 4. The agent updates the ByoHost status
 
-With the certificate, the agent gets the existing ByoHost named `<hostname>` in the namespace of `--namespace` (`default` by default) and reports the platform of the host and the agent version in its status. The agent cannot create or modify the ByoHost metadata or spec; an administrator sets and updates labels (such as `role=control-plane` or `role=worker`) and annotations on the ByoHost. The `--label` flag of the agent is deprecated and ignored.
+With the certificate, the agent gets the existing ByoHost named `<hostname>` in the namespace of `--namespace` (`default` by default) and reports the platform of the host and the agent version in its status. The agent cannot create or modify the ByoHost metadata or spec; an administrator sets and updates labels (such as `role=control-plane` or `role=worker`) and annotations on the ByoHost.
 
 A ByoMachine selects only the ByoHosts in its own namespace, so register the host in the namespace of the cluster that uses it. `clusterctl move` also moves only the objects in the namespace of the cluster.
 
@@ -257,6 +257,13 @@ When the certificate has expired, for example after the host was off for a long 
   ```
 
 - Kubernetes cannot revoke a client certificate. To revoke what the certificate of a host can access while you keep the host, see [Revoking the certificate of a host](#revoking-the-certificate-of-a-host). When you remove a host, delete its ByoHost after its Machine is deleted, and remove the kubeconfig and the private key of the host from it (`sudo apt purge byoh-hostagent` with the package removes `/root/.byoh`). Deleting the ByoHost also garbage-collects its `byohost-editor-<hostname>` RoleBinding, which removes its ByoHost and event permissions in its namespace. Because hosts cannot create ByoHosts and ByoAdmission denies renewal CSRs when the ByoHost does not exist, a removed host cannot recreate its ByoHost or renew its certificate. Its existing certificate still stays valid until it expires with the group-level CSR permissions (`byoh-csr-creator-clusterrole`), so a shorter `--certExpiryDuration` shortens this window.
+- Check the CSRs with `kubectl get csr`. The condition of a denied CSR tells why:
+
+  ```shell
+  kubectl get csr <name> -o jsonpath='{.status.conditions}'
+  ```
+
+  After you fix the cause, restart the agent, which creates a new CSR. kube-controller-manager deletes a denied CSR one hour later.
 
 ### Revoking the certificate of a host
 
@@ -302,11 +309,3 @@ If a single host is suspected of being compromised, you can isolate it from the 
    - `ByoAdmission` denies any certificate renewal CSR from `byoh:host:<namespace>:<hostname>:<registrationID>` because the `ByoHost` no longer exists.
 
 3. If you also want to block the compromised host from submitting denied CSRs until its current certificate expires, add a `ValidatingAdmissionPolicy` (or equivalent admission control) that rejects `CertificateSigningRequest` creation when `request.userInfo.username == 'byoh:host:<namespace>:<hostname>:<registrationID>'`, without affecting other hosts in `byoh:hosts`.
-
-- Check the CSRs with `kubectl get csr`. The condition of a denied CSR tells why:
-
-  ```shell
-  kubectl get csr <name> -o jsonpath='{.status.conditions}'
-  ```
-
-  After you fix the cause, restart the agent, which creates a new CSR. kube-controller-manager deletes a denied CSR one hour later.
